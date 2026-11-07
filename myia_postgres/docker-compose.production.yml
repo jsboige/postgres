@@ -23,6 +23,11 @@ services:
     # Default 64MB /dev/shm starves parallel queries; GIN index work benefits from more.
     shm_size: 256mb
 
+    # Fleet container-bounds mandate (Maintenance #303, 2026-11-07): every container
+    # must be fully bounded. 1024 pids > max_connections(400) + parallel workers +
+    # background processes, so legit peak load can never hit the ceiling.
+    pids_limit: 1024
+
     env_file:
       - .env  # POSTGRES_PASSWORD only — local, gitignored, never committed
 
