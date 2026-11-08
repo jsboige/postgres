@@ -23,11 +23,6 @@ services:
     # Default 64MB /dev/shm starves parallel queries; GIN index work benefits from more.
     shm_size: 256mb
 
-    # Fleet container-bounds mandate (Maintenance #303, 2026-11-07): every container
-    # must be fully bounded. 1024 pids > max_connections(400) + parallel workers +
-    # background processes, so legit peak load can never hit the ceiling.
-    pids_limit: 1024
-
     env_file:
       - .env  # POSTGRES_PASSWORD only — local, gitignored, never committed
 
@@ -55,6 +50,13 @@ services:
           # analytics DB; the host's RAM is reserved primarily for vLLM/Qdrant.
           memory: 4G
           cpus: '4'
+          # Fleet container-bounds mandate (Maintenance #303, 2026-11-07): every
+          # container fully bounded. 1024 pids > max_connections(400) + parallel
+          # workers + background procs, so legit peak load never hits the ceiling.
+          # NOTE: kept inside deploy.resources.limits — a top-level `pids_limit`
+          # alongside this block makes `docker compose up` fail with "can't set
+          # distinct values on 'pids_limit' and 'deploy.resources.limits.pids'".
+          pids: 1024
         reservations:
           memory: 512M
 
