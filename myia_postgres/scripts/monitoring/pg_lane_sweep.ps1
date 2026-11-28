@@ -27,6 +27,8 @@ SELECT 'conversations='||count(*) FROM conversations
 UNION ALL SELECT 'messages='||count(*) FROM messages
 UNION ALL SELECT 'ingest_staleness_h='||round(extract(epoch from (now()-max(ingested_at)))/3600.0,1) FROM conversations
 UNION ALL SELECT 'last_ingest_utc='||coalesce(max(ingested_at)::text,'none') FROM conversations
+UNION ALL SELECT 'last_activity_utc='||coalesce(max(last_ts)::text,'none') FROM conversations
+UNION ALL SELECT 'activity_staleness_min='||round(extract(epoch from (now()-max(last_ts)))/60.0,0) FROM conversations
 UNION ALL SELECT 'db_size='||pg_size_pretty(pg_database_size('unified_store'))
 UNION ALL SELECT 'ssl='||current_setting('ssl')
 UNION ALL SELECT 'active_connections='||count(*) FROM pg_stat_activity WHERE datname='unified_store'

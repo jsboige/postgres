@@ -15,14 +15,15 @@ Contexte : le store est l'index unifié des conversations de TOUTE la flotte (9 
 & D:\postgres\myia_postgres\scripts\monitoring\pg_lane_sweep.ps1
 ```
 
-Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy) | 0.0.0.0:5433->5432` · comptes non nuls · `ingest_staleness_h` faible · `ssl=on` · dump du jour présent sur les DEUX jambes · schtask Last Result = 0 · endpoints OPEN.
+Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy) | 0.0.0.0:5433->5432` · comptes non nuls · `activity_staleness_min` faible (c'est LA mesure de vie du store) · `ingest_staleness_h` (créations seulement, peut rester à 1–2 h sur un store parfaitement vivant) · `ssl=on` · dump du jour présent sur les DEUX jambes · schtask Last Result = 0 · endpoints OPEN.
 
 ## 2. Jugement (seuils)
 
 | Sonde | OK | WARN | ERROR |
 |---|---|---|---|
 | Container | Up (healthy) | Up (unhealthy) | Absent/Exited/Restarting |
-| `ingest_staleness_h` | < 12 | 12–24 | > 24 (flotte muette = pipeline cassé) |
+| `activity_staleness_min` (dernier message écrit, `conversations.last_ts`) | < 60 | 60–720 | > 720 |
+| `ingest_staleness_h` (dernière **nouvelle** conversation — ne mesure que les créations, pas les écrits) | < 12 | 12–24 | > 24 |
 | `conversations` | ≥ 15 000 | 10 000–15 000 | < 10 000 → suspicion poison |
 | Dump du jour (après ~04:00) | 2/2 jambes | 1/2 (dégradé) | 0/2 |
 | Schtask Last Result | 0 | — | ≠ 0 |
