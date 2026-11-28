@@ -74,3 +74,20 @@ foreach ($t in @(@{h='localhost';p=5433}, @{h='pg.myia.io';p=5432})) {
     } catch { Write-Output "$($t.h):$($t.p) -> FAIL ($($_.Exception.InnerException.Message))" }
     finally { $c.Dispose() }
 }
+
+# A live container is not a live port: a WSL VM stop on the host drops the Docker
+# NAT publish rules, and a container that is "Up (healthy)" then has a dead port
+# (2026-11-28, 02:03:45Z -> 02:17:40Z: PostgreSQL ready, clients in pg-unavailable).
+# A TCP connect does not see that; a real PostgreSQL handshake does. Both probes run
+# from inside the container (password read from the container env, never printed):
+#   host-published  -> host.docker.internal:5433, i.e. the Docker publish rule itself
+#   public          -> pg.myia.io:5432, the Freebox NAT to ai-01:5433 (hairpin)
+Write-Output '=== 6. ENDPOINT PROTOCOLE (handshake PostgreSQL reelle) ==='
+foreach ($t in @(@{ name = 'host-published'; host = 'host.docker.internal'; port = 5433 },
+                 @{ name = 'public'         ; host = 'pg.myia.io'        ; port = 5432 })) {
+    $sh = 'export PGPASSWORD=$POSTGRES_PASSWORD PGCONNECT_TIMEOUT=8; psql -h __HOST__ -p __PORT__ -U unified_store -d unified_store -tAc ''select 1'' 2>&1'
+    $sh = $sh.Replace('__HOST__', $t.host).Replace('__PORT__', "$($t.port)")
+    $r  = (docker exec postgres_production sh -c $sh | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $r -match '^1') { Write-Output "$($t.name) ($($t.host):$($t.port)) -> PG OK" }
+    else { Write-Output "$($t.name) ($($t.host):$($t.port)) -> PG FAIL exit=$LASTEXITCODE out=$($r -replace '\s+',' ')" }
+}

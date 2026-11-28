@@ -32,6 +32,10 @@ Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy)
 | F: (USB Desk SSD) | monté | absent → jambe locale morte | — |
 | localhost:5433 | OPEN | — | fermé |
 | pg.myia.io:5432 | OPEN | fermé (NAT/box) mais 5433 OK | les deux fermés |
+| §6 `host-published` — handshake PostgreSQL réel via la règle de publication Docker | PG OK | — | PG FAIL alors que le conteneur est Up → **règle NAT perdue** (voir §4) |
+| §6 `public` — handshake réel via `pg.myia.io:5432` | PG OK | PG FAIL mais `host-published` OK (NAT de la box) | — |
+
+**Un conteneur vivant n'est pas un port vivant.** Un `wsl --shutdown` sur l'hôte (MAJ NVIDIA, compaction VHDX, reboot) fait tomber les règles NAT Docker — rapporté par Maintenance#434, et cohérent avec mes mesures du 28/11 : le conteneur reste « Up (healthy) », PostgreSQL est prêt, et les clients sont en `pg-unavailable` (02:03:45Z → 02:17:40Z, ~14 min sur toute la flotte). Le TCP-connect seul ne le voit pas : juger sur §6.
 
 `conversations` < poison floor → **[ASK] immédiat**, ne JAMAIS restaurer/dropper sans GO user explicite (chaîne complète : heure, count, dernier dump sain des deux jambes). Le poison-guard du backup (MinRows 15000) refuse déjà de sauvegarder une base écrasée.
 
@@ -50,6 +54,7 @@ Précédents : 12/06/2026 (SYSTEM ne voit pas G:, corrigé en principal interact
 ## 4. Gestes permis / interdits
 
 - **Panne = réparation sans GO** (mandat user 28/10) : `docker start postgres_production`, `docker compose -f myia_postgres\docker-compose.production.yml up -d`, re-run backup. Prévenir sur le dashboard dans le même cycle.
+- **Règle NAT perdue** (conteneur Up, §6 `host-published` en PG FAIL) → `docker restart postgres_production`, **unitaire**. Un `docker start` sur un conteneur déjà Up ne refait pas la règle. Coupure côté base ≈ 1 s (mesuré 28/11 : arrêt propre 02:17:39,557Z → prêt 02:17:40,695Z), données intactes. Vérifier §6 après, prévenir dans le même cycle, et signaler l'événement hôte à ai-01:Maintenance.
 - **Interdits sans GO user** : restore, drop/recreate DB ou volume, suppression de dumps, modification du schtask (une seule fenêtre UAC par lane, batchée).
 - Restore = `pg_restore` d'un dump `-Fc` ; procédure de drill testée le 31/10/2026 (voir `myia_postgres/docs/`).
 
