@@ -7,15 +7,15 @@ supportedDebianSuites=(
 	bookworm
 )
 supportedAlpineVersions=(
+	3.24
 	3.23
-	3.22
 )
 defaultDebianSuite="${supportedDebianSuites[0]}"
 declare -A debianSuites=(
 )
 defaultAlpineVersion="${supportedAlpineVersions[0]}"
 declare -A alpineVersions=(
-	#[14]='3.16'
+	#[19]='3.24'
 )
 
 cd "$(dirname "$(readlink -f "$BASH_SOURCE")")"
