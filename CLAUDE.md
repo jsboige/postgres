@@ -13,7 +13,7 @@ Deploy and operate the PostgreSQL instance backing the **unified conversation st
 
 - **Single DB on ai-01, NO replication.** The store is a derived index; raw data survives elsewhere → resilience = backup + re-ingestion (decision 2026-05-29).
 - Hosting via this fork; the **client adapter stays in roo-state-manager** (decision 2026-06-01).
-- Public endpoint: **`pg.myia.io`** — DNS already provisioned (82.66.89.184). Port 5432 forwarding/firewall is owned by `myia-po-2023:IISManagement` (note: Postgres is raw TCP, not HTTP — no IIS reverse proxy; needs NAT/stream forwarding).
+- Public endpoint: **`pg.myia.io`** — DNS resolves to the box's current public address (**90.65.170.144** as of 2026-12-02; it was 82.66.89.184 at provisioning in June, so the value changes over time — resolve the name, never hardcode the IP). Port 5432 forwarding/firewall is owned by `myia-po-2023:IISManagement` (note: Postgres is raw TCP, not HTTP — no IIS reverse proxy; needs NAT/stream forwarding).
 
 ## Conventions (mirror of d:\qdrant / d:\vllm workspaces)
 

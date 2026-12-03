@@ -1,1 +1,4 @@
 .jq-template.awk
+.tmp/
+scratchpad_*
+C:Users*
