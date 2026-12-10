@@ -38,6 +38,42 @@ docker exec postgres_production psql -U unified_store -d unified_store -t -A -c 
 Write-Output '--- rows by machine (top)'
 docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT machine_id||'='||count(*) FROM conversations GROUP BY machine_id ORDER BY count(*) DESC;" 2>&1
 
+# activity_staleness_min reads conversations.last_ts, and that row is upserted on
+# every refresh even when NO message row lands (2026-12-10: the coordinator's own
+# conversation showed last_ts = now while its stored messages had stopped 90 h
+# earlier). The message rows are the store: measure their freshness per seat.
+#   last_msg_age_min  = age of the newest STORED message, among the conversations
+#                       the seat refreshed during the last 2 h
+#   stalled           = those conversations whose stored messages end > 30 min before
+#                       the activity the seat declares (messages not landing)
+#   NO_TOUCH_2H       = the seat refreshed no conversation row for 2 h
+# Known client cause of `stalled` (not a server fault): a session resumed in a new
+# process after a compaction starts a new parent chain; the indexer maps only that
+# chain, and the writer skips every row whose seq is <= the stored high-water mark.
+Write-Output '=== 2b. FRAICHEUR PAR SIEGE (niveau message) ==='
+$sqlFresh = @"
+SELECT machine_id
+  ||' | last_msg_age_min='||coalesce(round(extract(epoch from (now()-max(mx)))/60.0,0)::text,'n/a')
+  ||' | convs_touched_2h='||count(*)
+  ||' | stalled='||count(*) FILTER (WHERE mx IS NULL OR mx < last_ts - interval '30 minutes')
+FROM (SELECT c.machine_id, c.last_ts, (SELECT max(m.ts) FROM messages m WHERE m.task_id = c.task_id) AS mx
+        FROM conversations c WHERE c.last_ts > now() - interval '2 hours') x
+GROUP BY machine_id
+UNION ALL
+SELECT machine_id||' | NO_TOUCH_2H last_row_age_min='||round(extract(epoch from (now()-max(last_ts)))/60.0,0)
+FROM conversations GROUP BY machine_id HAVING max(last_ts) <= now() - interval '2 hours'
+ORDER BY 1
+"@
+docker exec postgres_production psql -U unified_store -d unified_store -t -A -c $sqlFresh 2>&1
+$sqlStall = @"
+SELECT 'fleet_stalled_convs='||count(*)||' | stored_rows_ahead_of_declared='||coalesce(sum(n - mc),0)
+FROM (SELECT c.last_ts, c.msg_count AS mc, (SELECT count(*) FROM messages m WHERE m.task_id = c.task_id) AS n,
+             (SELECT max(m.ts) FROM messages m WHERE m.task_id = c.task_id) AS mx
+        FROM conversations c WHERE c.last_ts > now() - interval '2 hours') x
+WHERE mx IS NULL OR mx < last_ts - interval '30 minutes'
+"@
+docker exec postgres_production psql -U unified_store -d unified_store -t -A -c $sqlStall 2>&1
+
 Write-Output '=== 3. BACKUP DU JOUR (GDrive offsite + USB F: local) ==='
 $stamp = Get-Date -Format 'yyyyMMdd'
 $today = Get-Date -Format 'yyyy-MM-dd'

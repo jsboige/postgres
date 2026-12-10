@@ -15,14 +15,16 @@ Contexte : le store est l'index unifié des conversations de TOUTE la flotte (9 
 & D:\postgres\myia_postgres\scripts\monitoring\pg_lane_sweep.ps1
 ```
 
-Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy) | 0.0.0.0:5433->5432` · comptes non nuls · `activity_staleness_min` faible (c'est LA mesure de vie du store) · `ingest_staleness_h` (créations seulement, peut rester à 1–2 h sur un store parfaitement vivant) · `ssl=on` · dump du jour présent sur les DEUX jambes · schtask Last Result = 0 · endpoints OPEN.
+Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy) | 0.0.0.0:5433->5432` · comptes non nuls · `activity_staleness_min` faible (la ligne de conversation) **et, en §2b, `last_msg_age_min` faible pour chaque siège — ce sont les messages stockés, la vraie mesure de vie du store** · `ingest_staleness_h` (créations seulement, peut rester à 1–2 h sur un store parfaitement vivant) · `ssl=on` · dump du jour présent sur les DEUX jambes · schtask Last Result = 0 · endpoints OPEN.
 
 ## 2. Jugement (seuils)
 
 | Sonde | OK | WARN | ERROR |
 |---|---|---|---|
 | Container | Up (healthy) | Up (unhealthy) | Absent/Exited/Restarting |
-| `activity_staleness_min` (dernier message écrit, `conversations.last_ts`) | < 60 | 60–720 | > 720 |
+| `activity_staleness_min` (dernière ligne de conversation rafraîchie, `conversations.last_ts` — rafraîchie même quand aucun message n'arrive) | < 60 | 60–720 | > 720 |
+| `last_msg_age_min` par siège (§2b — âge du dernier **message stocké**, parmi les conversations rafraîchies depuis 2 h) | < 60 | 60–720 | > 720 |
+| `stalled` par siège (§2b — conversations actives dont les messages stockés s'arrêtent > 30 min avant l'activité déclarée) ; `NO_TOUCH_2H` = siège muet | 0 | ≥ 1 → défaut client, router (pas un geste serveur) ; `NO_TOUCH_2H` → router vers le siège | — |
 | `ingest_staleness_h` (dernière **nouvelle** conversation — ne mesure que les créations, pas les écrits) | < 12 | 12–24 | > 24 |
 | `conversations` | ≥ 15 000 | 10 000–15 000 | < 10 000 → suspicion poison |
 | Dump du jour (après ~04:00) | 2/2 jambes | 1/2 (dégradé) | 0/2 |
@@ -36,6 +38,8 @@ Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy)
 | §6 `public` — handshake réel via `pg.myia.io:5432` | PG OK | PG FAIL mais `host-published` OK (NAT de la box) | — |
 
 **Un conteneur vivant n'est pas un port vivant.** Un `wsl --shutdown` sur l'hôte (MAJ NVIDIA, compaction VHDX, reboot) fait tomber les règles NAT Docker — rapporté par Maintenance#434, et cohérent avec mes mesures du 28/11 : le conteneur reste « Up (healthy) », PostgreSQL est prêt, et les clients sont en `pg-unavailable` (02:03:45Z → 02:17:40Z, ~14 min sur toute la flotte). Le TCP-connect seul ne le voit pas : juger sur §6.
+
+**Une ligne de conversation active n'est pas un message stocké.** Mesuré le 10/12/2026 : `activity_staleness_min=0` alors que 22 conversations vivantes sur 8 sièges ne recevaient plus aucun message (jusqu'à 90 h). Cause client (code de `roo-state-manager`, pas le serveur) : une session rouverte dans un nouveau processus après une compaction démarre une nouvelle chaîne de messages ; l'indexeur ne mappe que cette chaîne, et l'écrivain n'envoie que les `seq` supérieurs au plus grand `seq` stocké (`selectNewMessageRows`) ⇒ tout est écarté, sans erreur, tant que la nouvelle chaîne n'a pas dépassé l'ancienne. Signature : `msg_count` déclaré < lignes stockées. Deuxième cause, plus rare : un caractère NUL dans le JSON d'un appel d'outil fait refuser le lot par le serveur (`unsupported Unicode escape sequence` au journal). Dans les deux cas : **aucun geste serveur** — relever (siège, workspace, heures) et router vers `myia-ai-01:roo-extensions` (propriétaire du code) et le siège ; les transcriptions sources sont intactes.
 
 `conversations` < poison floor → **[ASK] immédiat**, ne JAMAIS restaurer/dropper sans GO user explicite (chaîne complète : heure, count, dernier dump sain des deux jambes). Le poison-guard du backup (MinRows 15000) refuse déjà de sauvegarder une base écrasée.
 
