@@ -37,14 +37,22 @@
 set -uo pipefail
 export MSYS_NO_PATHCONV=1      # Git Bash would rewrite container paths into Windows paths
 
-HERE="$(dirname "$0")"
+# Absolute, from THIS script's location (second independent review, 2026-12-11, finding 1):
+# "cd <dir> && cygpath -m ." returns "." on this host, i.e. the launch directory, which is the
+# wrong root when the script is launched from anywhere but the repository root.
+abs_dir() { if command -v cygpath >/dev/null 2>&1; then cygpath -am "$1"; else (cd "$1" && pwd); fi; }
+HERE="$(abs_dir "$(dirname "$0")")"
+APP_ROOT="$(dirname "$(dirname "$HERE")")"
+REPO_ROOT="$(dirname "$APP_ROOT")"
+[ -f "$REPO_ROOT/myia_postgres/scripts/security/rotate-store-admin-password.sh" ] || { echo "REFUSED | the repository root was not resolved from this script's location (got '$REPO_ROOT')"; exit 3; }
+case "$REPO_ROOT" in [A-Za-z]:/*|/*) ;; *) echo "REFUSED | the repository root is not an absolute path (got '$REPO_ROOT')"; exit 3;; esac
 CONTAINER="${PG_CONTAINER:-postgres_production}"
 DB="${PG_DB:-unified_store}"
 ADMIN_ROLE=store_admin
 SOCK=/var/run/postgresql
 ADMIN_LINE='^STORE_ADMIN_PASSWORD=[0-9a-f]{64}$'
 MODE=rotate
-ENV_FILE="$HERE/../../.env"
+ENV_FILE="$APP_ROOT/.env"
 ENV_EXPLICIT=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,8 +62,6 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-APP_ROOT="$(cd "$HERE/../.." && cygpath -m .)"
-REPO_ROOT="$(cd "$APP_ROOT/.." && cygpath -m .)"
 
 # Interlock, added after the exercise of 2026-12-11: a rehearsal env file combined with the
 # DEFAULT container silently aims at production (four rotations went there). A rehearsal must
@@ -150,10 +156,14 @@ printf '%s' "$new" | grep -qE '^[0-9a-f]{64}$' || { echo "STOP | the generator d
 # ---- set it over the local socket: the statement goes in on a pipe --------------------------
 err="$(printf "ALTER ROLE %s WITH PASSWORD '%s';\n" "$ADMIN_ROLE" "$new" \
   | docker exec -i "$CONTAINER" psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$ADMIN_ROLE" -d postgres 2>&1)"; rc=$?
-if [ "$rc" -ne 0 ] || [ -n "$err" ]; then
+# Decided on the exit code ALONE (second review, finding 9): the previous test also looked at
+# the output, so a server NOTICE made it claim "not in force" while the password WAS in force,
+# and the env file stayed stale.
+if [ "$rc" -ne 0 ]; then
   echo "STOP | the password change FAILED, so it is not in force (psql rc=$rc): $(printf '%s' "$err" | sed "s/$new/<redacted>/g" | head -n 1 | cut -c1-140)"
   exit 3
 fi
+[ -z "$err" ] || echo "INFO | the server said, and it is not a failure (password redacted): $(printf '%s' "$err" | sed "s/$new/<redacted>/g" | head -n 1 | cut -c1-140)"
 
 # ---- prove it the way an administration client connects ------------------------------------
 select_probe_path || { echo "STOP | no password-protected path was found: the new password cannot be proven (it IS set, $ENV_FILE is untouched). Rerun to set another password."; exit 4; }

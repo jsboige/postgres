@@ -32,6 +32,19 @@
 # never printed. The new administration password is 32 bytes from the kernel generator
 # (/dev/urandom - an md5(random()) derivation was rejected by the independent review of
 # 2026-12-11), printed on ONE line as STORE_ADMIN_PASSWORD=<64 hex chars>, on apply only.
+#
+# Second independent review (2026-12-11), findings closed here:
+#   3. both transactions set log_statement = none and log_min_duration_statement = -1 LOCALLY:
+#      a statement that carries a password is never logged, whatever the server setting is;
+#   4. rollback refuses an EMPTY fleet password (shell guard, before anything else):
+#      "PASSWORD ''" would have cleared it and cut every seat;
+#   5. the drop of the temporary superuser has its status tested, and probe P13 measures that
+#      exactly one superuser is left;
+#   7. the probe's advisory lock is taken with pg_try_advisory_xact_lock: it never waits;
+#  10. the foreign-role check (C2) compares by equality, not by substring.
+#  11. R0 (2026-12-11): the rollback is refused when step 2 is in place on the instance (a seat
+#      role, the group store_fleet, or the #5072 (b) cap): it would not restore the state step 1
+#      was applied to, and the way back has an order (the seats and the cap first).
 set -uo pipefail
 
 MODE="${1:-help}"
@@ -115,10 +128,13 @@ check_core() {  # shared by check and apply: every precondition, no side effect
 
   [ -n "$FLEET_PW" ] && ok "C1 fleet password present in container env" "POSTGRES_PASSWORD is set (value and length never printed)" || bad "C1 fleet password" "POSTGRES_PASSWORD empty"
 
+  # Compared by EQUALITY (review, finding 10): a substring match let an orphan list holding
+  # both the mover and a foreign role pass as a warning.
   orphan="$(q "$BOOT" -c "select string_agg(rolname,',') from pg_roles where rolname not like 'pg\_%' and rolname not in ('$FLEET_ROLE','$ADMIN_ROLE')")"
   case "$orphan" in
-    ""|*"$MOV"*) [ -z "$orphan" ] && ok "C2 no foreign role" "only $FLEET_ROLE" || warn "C2 foreign role present" "$orphan (a leftover $MOV is dropped by apply)";;
-    *) bad "C2 no foreign role" "$orphan";;
+    "")     ok "C2 no foreign role" "only $FLEET_ROLE";;
+    "$MOV") warn "C2 foreign role present" "a leftover $MOV is dropped by apply";;
+    *)      bad "C2 no foreign role" "$orphan";;
   esac
 
   conv="$(q "$BOOT" -c "select count(*) from conversations")"
@@ -137,6 +153,9 @@ check_core() {  # shared by check and apply: every precondition, no side effect
     *) bad "C7 fleet password authenticates over TCP" "${out:0:120} - the seats would lose access; refusing";;
   esac
   if command -v od >/dev/null 2>&1 && [ -r /dev/urandom ]; then ok "C7b generator" "od + /dev/urandom present (32 random bytes for the administration password)"; else bad "C7b generator" "od or /dev/urandom missing: cannot generate a password"; fi
+  # Informational (review, finding 3): the transaction sets both settings LOCALLY, so the
+  # statement that carries a password is never logged, whatever the server-wide setting is.
+  say "INFO | C7c server logging: $(q "$BOOT" -c "select 'log_statement='||current_setting('log_statement')||' log_min_duration_statement='||current_setting('log_min_duration_statement')") - both are set locally in the transaction"
   say "INFO | C8 apply would do: rename oid 10 -> $ADMIN_ROLE, new $FLEET_ROLE (same password, no superuser), GRANT DML on $(relcount) public relations, ALTER DEFAULT PRIVILEGES, regenerate the $ADMIN_ROLE password - all in ONE transaction"
 }
 
@@ -168,6 +187,10 @@ do_apply() {
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '180s';
+-- the next statements carry passwords: this transaction must not log them, whatever the
+-- server-wide setting is (review, finding 3)
+SET LOCAL log_statement = 'none';
+SET LOCAL log_min_duration_statement = -1;
 ALTER ROLE $FLEET_ROLE RENAME TO $ADMIN_ROLE;
 CREATE ROLE $FLEET_ROLE LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'fleet_pw';
 GRANT USAGE ON SCHEMA public TO $FLEET_ROLE;
@@ -188,9 +211,14 @@ SQL
 
   printf 'STORE_ADMIN_PASSWORD=%s\n' "$ADMINPW"
   unset ADMINPW adminpw
-  drop_mover
-  trap - EXIT
-  say "INFO | temporary superuser $MOV dropped"
+  # The drop's STATUS is tested (review, finding 5): the previous call discarded it, announced
+  # "dropped", and a leftover superuser could have gone unnoticed (probe P13 now measures it).
+  if qs "$(su_role)" -c "DROP ROLE IF EXISTS $MOV" >/dev/null; then
+    trap - EXIT
+    say "INFO | temporary superuser $MOV dropped"
+  else
+    die "the temporary superuser $MOV could NOT be dropped - remove it by hand (DROP ROLE $MOV); state=$(state)"
+  fi
   say "STATE=applied"
   status
   say "RESULT pass=$PASS fail=$FAIL"
@@ -198,7 +226,23 @@ SQL
 }
 
 do_rollback() {
-  local st i left
+  local st i left seats
+  # The equivalent of C1, missing here until the review (finding 4): with POSTGRES_PASSWORD
+  # absent from the container environment, \getenv yields an EMPTY value and "PASSWORD ''"
+  # CLEARS the fleet password - every seat would lose TCP access. Refused before anything.
+  [ -n "$FLEET_PW" ] || die "POSTGRES_PASSWORD is empty in the container environment: the rollback would set an EMPTY fleet password and cut every seat - nothing changed"
+  # R0 (2026-12-11): step 2 owns this instance now. Rolling step 1 back under it would leave the
+  # seat roles - and the group store_fleet - with their rights, and the fleet role a superuser
+  # again on the public surface. It is not the state step 1 was applied to: refused, and the
+  # order of the way back is written down (docs/security-5072-roles-dedies.md).
+  seats="$(q "$BOOT" -c "select string_agg(rolname,',') from pg_roles where rolname like 'seat.%' or rolname='store_fleet'")"
+  case "$seats" in
+    "") : ;;
+    *) die "step 2 is in place on this instance ($seats): remove the seats and the cap first, then roll step 1 back - nothing changed";;
+  esac
+  if [ -f "$PGDATA/pg_hba.conf" ] && grep -q '#5072 (b) phase 1' "$PGDATA/pg_hba.conf"; then
+    die "the #5072 (b) cap is installed on this instance: it keeps the fleet role on the public surface. Remove the cap first (apply-5072-step2-hba.sh --rollback-all) - nothing changed"
+  fi
   st="$(state)"
   if [ "$st" = "fresh" ]; then say "NOTHING_TO_UNDO (already fresh)"; exit 0; fi
   [ "$st" = "applied" ] || die "unexpected role state: $st"
@@ -230,6 +274,9 @@ do_rollback() {
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '180s';
+-- the last statement carries the fleet password: it must not be logged (review, finding 3)
+SET LOCAL log_statement = 'none';
+SET LOCAL log_min_duration_statement = -1;
 REVOKE ALL ON SCHEMA public FROM $FLEET_ROLE;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $FLEET_ROLE;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM $FLEET_ROLE;
@@ -237,14 +284,21 @@ ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public REVOKE ALL ON TAB
 ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public REVOKE ALL ON SEQUENCES FROM $FLEET_ROLE;
 DROP ROLE $FLEET_ROLE;
 ALTER ROLE $ADMIN_ROLE RENAME TO $FLEET_ROLE;
+-- The empty-password guard is the shell test at the top of do_rollback, and only that one:
+-- psql does NOT interpolate a variable inside a dollar-quoted block (measured 2026-12-11: a DO
+-- block written for the same purpose failed with a syntax error, on every value).
 ALTER ROLE $FLEET_ROLE PASSWORD :'fleet_pw';
 COMMIT;
 SQL
   then ok "R2 rolled back in one transaction" "grants revoked, $FLEET_ROLE dropped, oid 10 back to $FLEET_ROLE with the fleet password"
   else die "R2 rollback transaction failed - nothing changed, state=$(state)"; fi
 
-  qs "$FLEET_ROLE" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1
-  trap - EXIT
+  if qs "$FLEET_ROLE" -c "DROP ROLE IF EXISTS $MOV" >/dev/null; then
+    trap - EXIT
+    say "INFO | temporary superuser $MOV dropped"
+  else
+    die "the temporary superuser $MOV could NOT be dropped - remove it by hand (DROP ROLE $MOV); state=$(state)"
+  fi
   say "STATE=fresh"
   status
   say "RESULT pass=$PASS fail=$FAIL"
@@ -264,8 +318,14 @@ do_probe() {
   case "$out" in (*dml-ok*) ok "P3 insert (rolled back)" "write path works";; (*) bad "P3 insert (rolled back)" "${out:0:120}";; esac
   out="$(tcp "select 'sequences='||count(*)||' all_usage='||bool_and(has_sequence_privilege(current_user, c.oid, 'USAGE')) from pg_class c where c.relkind='S' and c.relnamespace='public'::regnamespace")"
   case "$out" in (*all_usage=true*) ok "P4 sequence USAGE" "$out (read-only check, no value consumed)";; (*) bad "P4 sequence USAGE" "${out:0:120}";; esac
-  out="$(tcp "select pg_advisory_xact_lock(hashtext('probe-5072'))")"   # returns void: success prints an empty line, rc 0
-  case "$out" in (*ERROR*|*FATAL*) bad "P4b advisory lock" "${out:0:120}";; (*) ok "P4b advisory lock" "the one non-DML statement of the client (pinned dashboard) works";; esac
+  # Taken WITHOUT waiting (review, finding 7): the blocking form had no timeout, so a colliding
+  # key held by a client session would hang the probe, and whatever cron runs it.
+  out="$(tcp "select pg_try_advisory_xact_lock(hashtext('probe-5072'))::text")"   # true | false
+  case "$out" in
+    (true) ok "P4b advisory lock" "the one non-DML statement of the client (pinned dashboard) works - taken without waiting";;
+    (*ERROR*|*FATAL*) bad "P4b advisory lock" "${out:0:120}";;
+    (*) bad "P4b advisory lock" "held by another session (${out:0:60}) - not a right problem; run the probe again when it is free";;
+  esac
 
   # Privilege introspection instead of attempted escalations (independent review 2026-12-11:
   # the probe must not run destructive statements, and a refused statement is not the measure).
@@ -285,6 +345,10 @@ do_probe() {
   case "$out" in ("member_of_admin=false") ok "P11 cannot act as $ADMIN_ROLE" "pg_has_role(MEMBER)=false (SET SESSION AUTHORIZATION needs superuser or membership)";; (*) bad "P11 cannot act as $ADMIN_ROLE" "${out:0:120}";; esac
   out="$(tcp "select 'admin_super='||rolsuper||' admin_createrole='||rolcreaterole from pg_roles where rolname='$ADMIN_ROLE'")"
   case "$out" in ("admin_super=true admin_createrole=true") ok "P12 administration account intact" "$ADMIN_ROLE keeps superuser and createrole";; (*) bad "P12 administration account intact" "${out:0:120}";; esac
+  # Exactly ONE superuser (review, finding 5): a temporary superuser left behind by an interrupted
+  # apply must be SEEN. The reference state of this store is $ADMIN_ROLE alone.
+  out="$(tcp "select 'superusers='||count(*)||' names='||coalesce(string_agg(rolname,','),'-') from pg_roles where rolsuper and rolname not like 'pg\_%'")"
+  case "$out" in ("superusers=1 names=$ADMIN_ROLE") ok "P13 one superuser" "$ADMIN_ROLE is the only superuser: no temporary superuser was left behind";; (*) bad "P13 one superuser" "${out:0:120}";; esac
 
   if [ -n "${ADMIN_PW:-}" ]; then
     out="$(tcp_admin "$WHO")"
