@@ -38,6 +38,12 @@ docker exec postgres_production psql -U unified_store -d unified_store -t -A -c 
 Write-Output '--- rows by machine (top)'
 docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT machine_id||'='||count(*) FROM conversations GROUP BY machine_id ORDER BY count(*) DESC;" 2>&1
 
+# 2026-12-11, roo-extensions#5072 option (c) step 1: the account the 9 seats use is no longer a
+# superuser (store_admin is). `true` on the fleet line = a regression or an undone rollback.
+Write-Output '=== 2c. ROLES (#5072 : le compte de la flotte ne doit pas etre superutilisateur) ==='
+docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT rolname||' | super='||rolsuper||' createdb='||rolcreatedb||' createrole='||rolcreaterole||' login='||rolcanlogin FROM pg_roles WHERE rolname NOT LIKE 'pg\_%' ORDER BY oid;" 2>&1
+docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT 'fleet_role_super='||rolsuper FROM pg_roles WHERE rolname='unified_store' UNION ALL SELECT 'admin_role_super='||coalesce((SELECT rolsuper FROM pg_roles WHERE rolname='store_admin')::text,'absent') UNION ALL SELECT 'public_tables='||count(*)||' owned_by_fleet='||count(*) FILTER (WHERE c.relowner=(SELECT oid FROM pg_roles WHERE rolname='unified_store')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r';" 2>&1
+
 # activity_staleness_min reads conversations.last_ts, and that row is upserted on
 # every refresh even when NO message row lands (2026-12-10: the coordinator's own
 # conversation showed last_ts = now while its stored messages had stopped 90 h

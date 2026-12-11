@@ -28,13 +28,20 @@ docker compose -f docker-compose.production.yml --project-directory . down
 docker ps --filter name=postgres_production
 docker logs -f postgres_production
 
-# psql shell
+# psql shell (lecture)
 docker exec -it postgres_production psql -U unified_store -d unified_store
+
+# psql shell (administration : migrations, restore, rôles) - socket local, pas de mot de passe
+docker exec -it postgres_production psql -U store_admin -d unified_store
 
 # Apply a migration (from roo-state-manager, source of truth for the schema)
 Get-Content d:\roo-extensions\mcps\internal\servers\roo-state-manager\migrations\001_init_unified_store.sql -Raw |
-  docker exec -i postgres_production psql -U unified_store -d unified_store -v ON_ERROR_STOP=1
+  docker exec -i postgres_production psql -U store_admin -d unified_store -v ON_ERROR_STOP=1
 ```
+
+Since 2026-12-11 the account the seats use (`unified_store`) is no longer a superuser: the
+administration account is `store_admin`, and its password lives in `.env` as
+`STORE_ADMIN_PASSWORD=` (never in git). See `docs/security-5072-step1.md`.
 
 Client connection string (roo-state-manager on this host):
 `postgresql://unified_store:<password>@localhost:5433/unified_store`

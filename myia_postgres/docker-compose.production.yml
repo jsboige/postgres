@@ -76,6 +76,8 @@ volumes:
 # 2. Start:      docker compose -f docker-compose.production.yml up -d
 # 3. Health:     docker ps --filter name=postgres_production   (STATUS "healthy")
 # 4. Migration:  Get-Content <roo-state-manager>/migrations/001_init_unified_store.sql -Raw |
-#                  docker exec -i postgres_production psql -U unified_store -d unified_store -v ON_ERROR_STOP=1
+#                  docker exec -i postgres_production psql -U store_admin -d unified_store -v ON_ERROR_STOP=1
+#                  (store_admin = the administration account since 2026-12-11; unified_store is the
+#                   seats' account and is no longer a superuser - see docs/security-5072-step1.md)
 # 5. Logs:       docker logs -f postgres_production
 # 6. Clean stop: docker compose -f docker-compose.production.yml down   (data persists in volume)

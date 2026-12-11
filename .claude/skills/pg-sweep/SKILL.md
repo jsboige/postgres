@@ -25,6 +25,7 @@ Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy)
 | `activity_staleness_min` (dernière ligne de conversation rafraîchie, `conversations.last_ts` — rafraîchie même quand aucun message n'arrive) | < 60 | 60–720 | > 720 |
 | `last_msg_age_min` par siège (§2b — âge du dernier **message stocké**, parmi les conversations rafraîchies depuis 2 h) | < 60 | 60–720 | > 720 |
 | `stalled` par siège (§2b — conversations actives dont les messages stockés s'arrêtent > 30 min avant l'activité déclarée) ; `NO_TOUCH_2H` = siège muet | 0 | ≥ 1 → défaut client, router (pas un geste serveur) ; `NO_TOUCH_2H` → router vers le siège | — |
+| §2c `fleet_role_super` — le compte des sièges (`unified_store`) ne doit **pas** être superutilisateur (décision user #5072, appliquée le 11/12) | `false`, et `admin_role_super=true` | — | `true` → régression ou retour arrière en cours : [WARN], lire `myia_postgres/docs/security-5072-step1.md`, ne pas « corriger » à la main |
 | `ingest_staleness_h` (dernière **nouvelle** conversation — ne mesure que les créations, pas les écrits) | < 12 | 12–24 | > 24 |
 | `conversations` | ≥ 15 000 | 10 000–15 000 | < 10 000 → suspicion poison |
 | Dump du jour (après ~04:00) | 2/2 jambes | 1/2 (dégradé) | 0/2 |
@@ -60,6 +61,7 @@ Précédents : 12/06/2026 (SYSTEM ne voit pas G:, corrigé en principal interact
 - **Panne = réparation sans GO** (mandat user 28/10) : `docker start postgres_production`, `docker compose -f myia_postgres\docker-compose.production.yml up -d`, re-run backup. Prévenir sur le dashboard dans le même cycle.
 - **Règle NAT perdue** (conteneur Up, §6 `host-published` en PG FAIL) → `docker restart postgres_production`, **unitaire**. Un `docker start` sur un conteneur déjà Up ne refait pas la règle. Coupure côté base ≈ 1 s (mesuré 28/11 : arrêt propre 02:17:39,557Z → prêt 02:17:40,695Z), données intactes. Vérifier §6 après, prévenir dans le même cycle, et signaler l'événement hôte à ai-01:Maintenance.
 - **Interdits sans GO user** : restore, drop/recreate DB ou volume, suppression de dumps, modification du schtask (une seule fenêtre UAC par lane, batchée).
+- **Comptes** (depuis le 11/12) : `unified_store` = rôle des sièges (lecture, écriture, `pg_dump`), **plus superutilisateur** ; `store_admin` = compte d'administration (migration, `createdb`, `pg_restore`, rôles) — `docker exec … psql -U store_admin`, socket local. Une erreur `permission denied` au journal après un geste de cette lane = mauvais compte, pas un droit à ajouter.
 - Restore = `pg_restore` d'un dump `-Fc` ; procédure de drill testée le 31/10/2026 (voir `myia_postgres/docs/`).
 
 ## 5. Inbox & dashboards

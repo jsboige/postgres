@@ -43,7 +43,9 @@ docker rm -f pg-restore-drill
 
 1. Stop writers first (fleet-side: `UNIFIED_STORE_DUAL_WRITE=0` or stop the MCP
    processes) — a restore under live dual-write re-diverges immediately.
-2. `docker exec postgres_production dropdb -U unified_store-postgres...` — see
-   `.env` for the superuser; then `createdb` + `pg_restore` as above, in-place.
+2. `docker exec postgres_production dropdb -U store_admin unified_store` — the
+   administration account (socket local, no password needed; over TCP its password
+   is `STORE_ADMIN_PASSWORD` in `.env`) — then `createdb` + `pg_restore` as
+   above, in-place.
 3. The poison-guard floor (MinRows 15000) protects the NEXT backup from
    backing up a half-restored DB.
