@@ -68,27 +68,52 @@ fi
 stored() { grep -E "$ADMIN_LINE" "$1" | head -n 1 | cut -d= -f2- | tr -d '\r'; }
 
 # Runs INSIDE the container as ONE argument of bash -c (so it holds no single quote): $1 = role,
-# $2 = database. Reads the password on the first line of stdin, the statement to run on the next
-# line. TCP on the container's own address, the way an outside client connects (scram-sha-256).
-TCP_HELPER='IFS= read -r PGPASSWORD; export PGPASSWORD; IP=$(hostname -i 2>/dev/null | tr " " "\n" | grep -v "^127\." | head -n 1); [ -n "$IP" ] || IP=127.0.0.1; exec psql -X -q -At -v ON_ERROR_STOP=1 "host=$IP port=5432 dbname=$2 user=$1 sslmode=prefer connect_timeout=8" -f -'
+# $2 = database, $3 = path (own-ip or loopback). Reads the password on the first line of stdin,
+# the statement to run on the next line. TCP on the chosen address (scram-sha-256).
+TCP_HELPER='IFS= read -r PGPASSWORD; export PGPASSWORD; case "$3" in loopback) IP=127.0.0.1;; *) IP=$(hostname -i 2>/dev/null | tr " " "\n" | grep -v "^127\." | head -n 1); [ -n "$IP" ] || IP=127.0.0.1;; esac; exec psql -X -q -At -v ON_ERROR_STOP=1 "host=$IP port=5432 dbname=$2 user=$1 sslmode=prefer connect_timeout=8" -f -'
 TCP_SQL="select 'AUTH-OK '||current_user||case when (select rolsuper from pg_roles where rolname=current_user) then ' super' else ' not-super' end||case when (select ssl from pg_stat_ssl where pid=pg_backend_pid()) then ' tls' else ' plain' end;"
 
-# tcp_auth ROLE PASSWORD : prints one line without a secret.
+# tcp_auth ROLE PASSWORD PATH : prints one line without a secret.
 # returns 0 = AUTH-OK, 1 = the server refused the credentials, 2 = no verdict (never a refusal).
 # A no-verdict is retried up to 3 times: measured on 2026-12-11, some exec sessions answered
 # "no password supplied" (client side, password never delivered) for a valid value.
 tcp_auth() {
   local out rc try
   for try in 1 2 3; do
-    out="$({ printf '%s\n' "$2"; printf '%s\n' "$TCP_SQL"; } | docker exec -i "$CONTAINER" bash -c "$TCP_HELPER" -- "$1" "$DB" 2>&1)"; rc=$?
+    out="$({ printf '%s\n' "$2"; printf '%s\n' "$TCP_SQL"; } | docker exec -i "$CONTAINER" bash -c "$TCP_HELPER" -- "$1" "$DB" "$3" 2>&1)"; rc=$?
     case "$out" in
       AUTH-OK\ *) printf '%s\n' "$out"; return 0;;
-      *"password authentication failed"*) echo "AUTH-REFUSED ($1 over TCP)"; return 1;;
+      *"password authentication failed"*) echo "AUTH-REFUSED ($1 over TCP, $3)"; return 1;;
     esac
     [ "$try" -eq 3 ] || sleep 1
   done
-  echo "AUTH-ERROR ($1 over TCP) rc=$rc after 3 attempts: $(printf '%s' "$out" | head -n 1 | cut -c1-110)"
+  echo "AUTH-ERROR ($1 over TCP, $3) rc=$rc after 3 attempts: $(printf '%s' "$out" | head -n 1 | cut -c1-110)"
   return 2
+}
+
+# ---- the path that carries the proof ---------------------------------------------------------
+# Two paths can carry a password proof, and which one is password-protected DEPENDS on the
+# #5072 (b) cap:
+#   own-ip   : the container's own address - the way an outside client reaches the server
+#              through the published port. Password-protected today; REFUSED once the cap is
+#              in force (the administration role is not on the public surface any more).
+#   loopback : 127.0.0.1 inside the container - TRUSTED today (the hba rule grants trust), so a
+#              proof taken there would be VACUOUS; password-protected once the cap is in force.
+# The path is therefore CHOSEN BY MEASUREMENT, never assumed: a deliberately wrong password
+# must come back refused with "password authentication failed". A path that accepts the wrong
+# password proves nothing and is not used.
+PROBE_PATH=""
+select_probe_path() {
+  local p
+  for p in own-ip loopback; do
+    tcp_auth "$ADMIN_ROLE" "definitely-not-the-password-000000000000" "$p" >/dev/null 2>&1
+    case "$?" in
+      1) PROBE_PATH="$p"; echo "PATH | $p is password-protected (a wrong password is refused)"; return 0;;
+      0) echo "PATH | $p accepts ANY password (trust): it cannot carry a proof";;
+      *) echo "PATH | $p gave no verdict";;
+    esac
+  done
+  return 1
 }
 
 # ---- preconditions (all read-only) --------------------------------------------------------
@@ -99,7 +124,8 @@ git -C "$REPO_ROOT" check-ignore -q -- "$ENV_FILE" 2>/dev/null || { echo "REFUSE
 if [ "$MODE" = "check" ]; then
   s="$(stored "$ENV_FILE")"
   [ -n "$s" ] || { echo "CHECK | FAIL | no STORE_ADMIN_PASSWORD line (64 hex chars) in $ENV_FILE"; exit 1; }
-  line="$(tcp_auth "$ADMIN_ROLE" "$s")"; v=$?
+  select_probe_path || { echo "CHECK | ERROR | no password-protected path was found: the stored value cannot be proven"; exit 1; }
+  line="$(tcp_auth "$ADMIN_ROLE" "$s" "$PROBE_PATH")"; v=$?
   [ "$v" -eq 0 ] && { echo "CHECK | PASS | $line"; exit 0; }
   [ "$v" -eq 1 ] && { echo "CHECK | FAIL | $line"; exit 1; }
   echo "CHECK | ERROR | $line - no verdict, neither proven nor refused"
@@ -130,9 +156,10 @@ if [ "$rc" -ne 0 ] || [ -n "$err" ]; then
 fi
 
 # ---- prove it the way an administration client connects ------------------------------------
-line="$(tcp_auth "$ADMIN_ROLE" "$new")"; v=$?
+select_probe_path || { echo "STOP | no password-protected path was found: the new password cannot be proven (it IS set, $ENV_FILE is untouched). Rerun to set another password."; exit 4; }
+line="$(tcp_auth "$ADMIN_ROLE" "$new" "$PROBE_PATH")"; v=$?
 if [ "$v" -eq 0 ]; then
-  echo "PASS | the new password authenticates over TCP | $line"
+  echo "PASS | the new password authenticates over TCP ($PROBE_PATH) | $line"
 else
   echo "STOP | $line"
   echo "STOP | the new password IS set but was not proven over TCP (verdict $v: 1 = refused, 2 = no verdict). $ENV_FILE is untouched and still holds the previous value, which is no longer valid. The local socket still trusts: rerun to set another password."
@@ -164,10 +191,10 @@ fi
 
 # ---- prove the previous value no longer opens anything -------------------------------------
 if [ -n "$old" ] && [ "$old" != "$new" ]; then
-  tcp_auth "$ADMIN_ROLE" "$old" >/dev/null 2>&1; v=$?
+  tcp_auth "$ADMIN_ROLE" "$old" "$PROBE_PATH" >/dev/null 2>&1; v=$?
   case "$v" in
     0) echo "FAIL | the PREVIOUS password is still accepted over TCP"; unset new old; exit 6;;
-    1) echo "PASS | the previous password is refused over TCP";;
+    1) echo "PASS | the previous password is refused over TCP ($PROBE_PATH)";;
     *) echo "INFO | no verdict on the previous password (v=$v: neither proven nor refused) - not claimed either way";;
   esac
 else
