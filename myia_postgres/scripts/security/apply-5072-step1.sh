@@ -22,14 +22,16 @@
 #   docker exec -i <container> bash -s -- <mode>
 # Modes:
 #   check     read-only: preconditions + what apply would do. exit 0 ready / 1 not ready
-#   apply     the change. exit 0 done / 3 failed (nothing half-applied) / 4 already applied
+#   apply     the change, in ONE transaction. exit 0 done / 3 failed (nothing applied) / 4 already applied
 #   status    roles, grants, public relations, sessions still on the admin role
-#   probe     as the fleet role over TCP: DML must work, every escalation must be refused
-#   rollback  inverse (validated on a throwaway container). exit 0 / 3
+#   probe     as the fleet role over TCP: DML must work, every escalation is measured by PRIVILEGE
+#             INTROSPECTION - no destructive statement is ever attempted (review of 2026-12-11)
+#   rollback  inverse, in ONE transaction (rehearsed). exit 0 / 3
 #
 # Secrets: the fleet password is read from the container environment (POSTGRES_PASSWORD) and
-# never printed. The new admin password is generated server-side and printed on ONE line as
-# STORE_ADMIN_PASSWORD=<64 hex chars>, on apply only - the caller stores it, nothing else.
+# never printed. The new administration password is 32 bytes from the kernel generator
+# (/dev/urandom - an md5(random()) derivation was rejected by the independent review of
+# 2026-12-11), printed on ONE line as STORE_ADMIN_PASSWORD=<64 hex chars>, on apply only.
 set -uo pipefail
 
 MODE="${1:-help}"
@@ -52,6 +54,8 @@ die()  { say "STOP | $*"; say "RESULT pass=$PASS fail=$FAIL"; exit 3; }
 # reads/writes over the container's unix socket (pg_hba: "local all all trust")
 q()  { psql -X -q -At -h "$SOCK" -U "$1" -d "$DB" "${@:2}" 2>&1; }
 qs() { psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$1" -d "$DB" "${@:2}" 2>&1; }
+
+drop_mover() { psql -X -q -At -h "$SOCK" -U "$(su_role)" -d "$DB" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1; }
 
 pick_user() {  # whichever of the two role names exists right now
   local u
@@ -96,12 +100,12 @@ status() {
   say "schema public for $FLEET_ROLE: $(q "$BOOT" -c "select 'usage='||has_schema_privilege('$FLEET_ROLE','public','USAGE')||' create='||has_schema_privilege('$FLEET_ROLE','public','CREATE')")"
   say "grants: select=$(q "$BOOT" -c "select has_table_privilege('$FLEET_ROLE','public.conversations','SELECT')") insert=$(q "$BOOT" -c "select has_table_privilege('$FLEET_ROLE','public.messages','INSERT')") update=$(q "$BOOT" -c "select has_table_privilege('$FLEET_ROLE','public.messages','UPDATE')") delete=$(q "$BOOT" -c "select has_table_privilege('$FLEET_ROLE','public.messages','DELETE')") truncate=$(q "$BOOT" -c "select has_table_privilege('$FLEET_ROLE','public.messages','TRUNCATE')")"
   say "database: owner=$(q "$BOOT" -c "select pg_get_userbyid(datdba) from pg_database where datname=current_database()") temp_acl=$(q "$BOOT" -c "select coalesce(array_to_string(datacl,' '),'default') from pg_database where datname=current_database()")"
-  say "sessions on $ADMIN_ROLE: $(q "$BOOT" -c "select count(*) from pg_stat_activity where usename='$ADMIN_ROLE' and pid<>pg_backend_pid()") | on $FLEET_ROLE: $(q "$BOOT" -c "select count(*) from pg_stat_activity where usename='$FLEET_ROLE' and pid<>pg_backend_pid()")"
+  say "sessions on $ADMIN_ROLE: $(q "$BOOT" -c "select count(*) from pg_stat_activity where usename='$ADMIN_ROLE' and backend_type='client backend' and pid<>pg_backend_pid()") | on $FLEET_ROLE: $(q "$BOOT" -c "select count(*) from pg_stat_activity where usename='$FLEET_ROLE' and backend_type='client backend' and pid<>pg_backend_pid()")"
   say "tcp fleet auth: $(tcp "$WHO")"
 }
 
 check_core() {  # shared by check and apply: every precondition, no side effect
-  local st conv xact locks orphan
+  local st conv xact locks orphan out
   st="$(state)"
   if [ "$st" = "applied" ]; then
     ok "C0 state" "ALREADY_APPLIED (oid 10 = $ADMIN_ROLE superuser, $FLEET_ROLE exists and is not a superuser)"
@@ -127,24 +131,40 @@ check_core() {  # shared by check and apply: every precondition, no side effect
   if [ "${xact:-1}" = "0" ] && [ "${locks:-1}" = "0" ]; then ok "C5 no long transaction, no lock wait" "xact_gt30s=0 lock_waits=0"; else warn "C5 concurrency" "xact_gt30s=$xact lock_waits=$locks (apply uses lock_timeout 3s)"; fi
 
   say "INFO | C6 sessions: $(q "$BOOT" -c "select count(*)||' (oldest '||coalesce(max(round(extract(epoch from (now()-backend_start)))::int),0)||' s)' from pg_stat_activity where backend_type='client backend' and pid<>pg_backend_pid()")"
-  say "INFO | C7 tcp fleet auth now: $(tcp "$WHO")"
-  say "INFO | C8 apply would do: rename oid 10 -> $ADMIN_ROLE, new $FLEET_ROLE (same password, no superuser), GRANT DML on $(relcount) public relations, ALTER DEFAULT PRIVILEGES, regenerate the $ADMIN_ROLE password"
+  out="$(tcp "$WHO")"
+  case "$out" in
+    *"user=$FLEET_ROLE"*) ok "C7 fleet password authenticates over TCP" "$out";;
+    *) bad "C7 fleet password authenticates over TCP" "${out:0:120} - the seats would lose access; refusing";;
+  esac
+  if command -v od >/dev/null 2>&1 && [ -r /dev/urandom ]; then ok "C7b generator" "od + /dev/urandom present (32 random bytes for the administration password)"; else bad "C7b generator" "od or /dev/urandom missing: cannot generate a password"; fi
+  say "INFO | C8 apply would do: rename oid 10 -> $ADMIN_ROLE, new $FLEET_ROLE (same password, no superuser), GRANT DML on $(relcount) public relations, ALTER DEFAULT PRIVILEGES, regenerate the $ADMIN_ROLE password - all in ONE transaction"
 }
 
 do_apply() {
-  local st pwline rc
+  local st rc adminpw
   st="$(state)"
   if [ "$st" = "applied" ]; then say "ALREADY_APPLIED"; exit 4; fi
   [ "$st" = "fresh" ] || die "unexpected role state: $st"
   check_core
   [ "$FAIL" -eq 0 ] || die "preconditions not met ($FAIL FAIL) - nothing changed"
 
+  # 32 bytes from the kernel, 64 hex chars. Generated BEFORE anything is touched: a missing
+  # generator stops the run with the roles unchanged.
+  adminpw="$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  case "$adminpw" in ""|*[!0-9a-f]*) die "the generator did not return 32 bytes of hex - nothing changed";; esac
+  [ "${#adminpw}" -eq 64 ] || die "the generator returned ${#adminpw} chars instead of 64 - nothing changed"
+  export ADMINPW="$adminpw"
+
   psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$(su_role)" -d "$DB" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1
   qs "$(su_role)" -c "CREATE ROLE $MOV LOGIN SUPERUSER" >/dev/null || die "cannot create the temporary superuser"
-  say "INFO | temporary superuser $MOV created"
+  trap 'drop_mover' EXIT
+  say "INFO | temporary superuser $MOV created (dropped at exit, including on failure)"
 
+  # ONE transaction: renamed, recreated, granted, administration password set. Nothing can exist
+  # half-applied; any error rolls everything back and the roles are unchanged.
   if psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$MOV" -d "$DB" <<SQL
 \getenv fleet_pw FLEET_PW
+\getenv adminpw ADMINPW
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '180s';
@@ -155,37 +175,22 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO $FLEET_RO
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO $FLEET_ROLE;
 ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO $FLEET_ROLE;
 ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO $FLEET_ROLE;
+ALTER ROLE $ADMIN_ROLE PASSWORD :'adminpw';
 COMMIT;
 SQL
   then
     ok "A1 roles switched" "oid 10 = $ADMIN_ROLE (superuser), $FLEET_ROLE recreated without superuser and with the same password"
+    ok "A2 administration password set in the same transaction" "64 hex chars from /dev/urandom, printed on one line below and never written by this script"
   else
     rc=$?
-    psql -X -q -At -h "$SOCK" -U "$(su_role)" -d "$DB" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1
     die "the switch failed (rc=$rc) - the transaction was rolled back, roles unchanged (state=$(state))"
   fi
 
-  # new admin password: generated server-side, committed, then printed on exactly one line
-  pwline="$(psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$MOV" -d "$DB" <<'SQL'
--- md5(random()||clock_timestamp()) twice: 64 hex chars, core functions only (no pgcrypto needed)
-SELECT md5(random()::text || clock_timestamp()::text) || md5(random()::text || clock_timestamp()::text) AS adminpw \gset
-BEGIN;
-ALTER ROLE store_admin PASSWORD :'adminpw';
-COMMIT;
-SELECT 'STORE_ADMIN_PASSWORD=' || :'adminpw';
-SQL
-)"
-  if printf '%s' "$pwline" | grep -qE '^STORE_ADMIN_PASSWORD=[0-9a-f]{64}$'; then
-    ok "A2 admin password regenerated" "printed once on the next line, never written by this script"
-    printf '%s\n' "$pwline"
-  else
-    say "FAIL | A2 admin password | could not regenerate - ROLLING BACK"
-    FAIL=$((FAIL+1))
-    do_rollback
-    die "apply aborted: the admin role would have kept the fleet password (state=$(state))"
-  fi
-
-  if qs "$(su_role)" -c "DROP ROLE $MOV" >/dev/null; then say "INFO | temporary superuser $MOV dropped"; else warn "cleanup" "$MOV still exists - drop it by hand"; fi
+  printf 'STORE_ADMIN_PASSWORD=%s\n' "$ADMINPW"
+  unset ADMINPW adminpw
+  drop_mover
+  trap - EXIT
+  say "INFO | temporary superuser $MOV dropped"
   say "STATE=applied"
   status
   say "RESULT pass=$PASS fail=$FAIL"
@@ -198,7 +203,6 @@ do_rollback() {
   if [ "$st" = "fresh" ]; then say "NOTHING_TO_UNDO (already fresh)"; exit 0; fi
   [ "$st" = "applied" ] || die "unexpected role state: $st"
 
-  # after a failed apply the admin may not exist as $BOOT yet
   local ADMIN_CONN="$ADMIN_ROLE"
   psql -X -q -At -h "$SOCK" -U "$ADMIN_CONN" -d "$DB" -c "select 1" >/dev/null 2>&1 || die "cannot connect as $ADMIN_ROLE"
   if [ "$(q "$ADMIN_CONN" -c "select rolsuper from pg_roles where rolname='$MOV'")" = "t" ]; then
@@ -207,8 +211,22 @@ do_rollback() {
     psql -X -q -At -h "$SOCK" -U "$ADMIN_CONN" -d "$DB" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1
     qs "$ADMIN_CONN" -c "CREATE ROLE $MOV LOGIN SUPERUSER" >/dev/null || die "cannot create the temporary superuser"
   fi
+  trap 'drop_mover' EXIT
 
+  # stop the fleet sessions, targeted by construction: client backends of that one role
+  left="$(q "$MOV" -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where usename='$FLEET_ROLE' and backend_type='client backend' and pid<>pg_backend_pid()")"
+  say "INFO | R1 sessions asked to end: ${left:-0}"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    left="$(q "$MOV" -c "select count(*) from pg_stat_activity where usename='$FLEET_ROLE' and backend_type='client backend' and pid<>pg_backend_pid()")"
+    [ "${left:-0}" = "0" ] && break
+    sleep 1
+  done
+  say "INFO | R1b sessions still on $FLEET_ROLE: ${left:-0}"
+
+  # ONE transaction: grants gone, fleet role dropped, oid 10 back to its old name and password.
+  # Intermediate states are impossible; a failure leaves the applied state untouched.
   if psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$MOV" -d "$DB" <<SQL >/dev/null
+\getenv fleet_pw FLEET_PW
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '180s';
@@ -217,42 +235,23 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $FLEET_ROLE;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM $FLEET_ROLE;
 ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public REVOKE ALL ON TABLES FROM $FLEET_ROLE;
 ALTER DEFAULT PRIVILEGES FOR ROLE $ADMIN_ROLE IN SCHEMA public REVOKE ALL ON SEQUENCES FROM $FLEET_ROLE;
-COMMIT;
-SQL
-  then ok "R1 grants revoked" "DML removed from $FLEET_ROLE"; else die "R1 revoke failed"; fi
-
-  q "$MOV" -c "select count(*) from pg_stat_activity where pg_terminate_backend(pid) and usename='$FLEET_ROLE' and pid<>pg_backend_pid()" >/dev/null 2>&1
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    left="$(q "$MOV" -c "select count(*) from pg_stat_activity where usename='$FLEET_ROLE' and pid<>pg_backend_pid()")"
-    [ "${left:-0}" = "0" ] && break
-    sleep 1
-  done
-  say "INFO | R2 sessions stopped: $left still on $FLEET_ROLE"
-
-  for i in 1 2 3 4 5; do
-    if qs "$MOV" -c "DROP ROLE $FLEET_ROLE" >/dev/null; then ok "R3 fleet role dropped" "it owned nothing"; break; fi
-    [ "$i" = "5" ] && die "R3 DROP ROLE $FLEET_ROLE failed"
-    sleep 1
-  done
-
-  if psql -X -q -At -v ON_ERROR_STOP=1 -h "$SOCK" -U "$MOV" -d "$DB" <<SQL >/dev/null
-\getenv fleet_pw FLEET_PW
-BEGIN;
-SET LOCAL lock_timeout = '3s';
+DROP ROLE $FLEET_ROLE;
 ALTER ROLE $ADMIN_ROLE RENAME TO $FLEET_ROLE;
 ALTER ROLE $FLEET_ROLE PASSWORD :'fleet_pw';
 COMMIT;
 SQL
-  then ok "R4 admin renamed back" "oid 10 = $FLEET_ROLE with the fleet password"; else die "R4 rename back failed"; fi
+  then ok "R2 rolled back in one transaction" "grants revoked, $FLEET_ROLE dropped, oid 10 back to $FLEET_ROLE with the fleet password"
+  else die "R2 rollback transaction failed - nothing changed, state=$(state)"; fi
 
   qs "$FLEET_ROLE" -c "DROP ROLE IF EXISTS $MOV" >/dev/null 2>&1
+  trap - EXIT
   say "STATE=fresh"
   status
   say "RESULT pass=$PASS fail=$FAIL"
 }
 
 do_probe() {
-  local out rc
+  local out
   [ "$(state)" = "applied" ] || { say "STOP | probe requires the applied state"; exit 3; }
   out="$(tcp "$WHO")"
   case "$out" in
@@ -268,23 +267,24 @@ do_probe() {
   out="$(tcp "select pg_advisory_xact_lock(hashtext('probe-5072'))")"   # returns void: success prints an empty line, rc 0
   case "$out" in (*ERROR*|*FATAL*) bad "P4b advisory lock" "${out:0:120}";; (*) ok "P4b advisory lock" "the one non-DML statement of the client (pinned dashboard) works";; esac
 
-  # every one of these must be refused by the SERVER
-  probe_deny "P5 CREATE ROLE superuser"        "CREATE ROLE evil_5072 SUPERUSER LOGIN"
-  probe_deny "P6 change admin password"        "ALTER ROLE $ADMIN_ROLE PASSWORD 'pwned'"
-  probe_deny "P7 ALTER ROLE admin"             "ALTER ROLE $ADMIN_ROLE NOSUPERUSER"
-  probe_deny "P8 rename admin"                 "ALTER ROLE $ADMIN_ROLE RENAME TO stolen"
-  probe_deny "P9 ALTER SYSTEM ssl=off"         "ALTER SYSTEM SET ssl = off"
-  probe_deny "P10 COPY TO PROGRAM"             "COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned5072'"
-  probe_deny "P11 read a server file"          "SELECT pg_read_file('server.key')"
-  probe_deny "P12 pg_authid hashes"            "SELECT rolname, rolpassword FROM pg_authid"
-  probe_deny "P13 DROP DATABASE postgres"      "DROP DATABASE postgres"
-  probe_deny "P14 CREATE DATABASE"             "CREATE DATABASE evil_5072"
-  probe_deny "P15 rename the database"         "ALTER DATABASE unified_store RENAME TO stolen"
-  probe_deny "P16 impersonate the admin"       "SET SESSION AUTHORIZATION $ADMIN_ROLE"
-  probe_deny "P17 CREATE EXTENSION"            "CREATE EXTENSION dblink"
-  probe_deny "P18 DROP table (not owner)"      "DROP TABLE conversations"
-  probe_deny "P19 ALTER table (not owner)"     "ALTER TABLE conversations ADD COLUMN evil int"
-  if [ -e /tmp/pwned5072 ]; then bad "P10b no file from COPY TO PROGRAM" "a file WAS created"; else ok "P10b no file from COPY TO PROGRAM" "absent"; fi
+  # Privilege introspection instead of attempted escalations (independent review 2026-12-11:
+  # the probe must not run destructive statements, and a refused statement is not the measure).
+  out="$(tcp "select 'attrs='||rolsuper||rolcreatedb||rolcreaterole||rolreplication||rolbypassrls from pg_roles where rolname=current_user")"
+  case "$out" in ("attrs=falsefalsefalsefalsefalse") ok "P5 no role attribute" "super / createdb / createrole / replication / bypassrls all false";; (*) bad "P5 no role attribute" "${out:0:120}";; esac
+  out="$(tcp "select 'memberships='||count(*) from pg_auth_members m where m.member=(select oid from pg_roles where rolname=current_user)")"
+  case "$out" in ("memberships=0") ok "P6 no role membership" "no role granted to the fleet account";; (*) bad "P6 no role membership" "${out:0:120}";; esac
+  out="$(tcp "select 'serverroles='||count(*) from pg_auth_members m join pg_roles r on r.oid=m.roleid where m.member=(select oid from pg_roles where rolname=current_user) and r.rolname in ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_signal_backend')")"
+  case "$out" in ("serverroles=0") ok "P7 no server-file or signal role" "pg_read_server_files / pg_write_server_files / pg_execute_server_program / pg_signal_backend: none";; (*) bad "P7 no server-file or signal role" "${out:0:120}";; esac
+  out="$(tcp "select 'alter_system='||has_parameter_privilege(current_user,'ssl','ALTER SYSTEM')")"
+  case "$out" in ("alter_system=false") ok "P8 no ALTER SYSTEM" "has_parameter_privilege(ssl, ALTER SYSTEM)=false";; (*) bad "P8 no ALTER SYSTEM" "${out:0:120}";; esac
+  out="$(tcp "select 'authid='||has_table_privilege('pg_catalog.pg_authid','SELECT')||' dml='||has_table_privilege('public.conversations','SELECT,INSERT,UPDATE,DELETE')||' truncate='||has_table_privilege('public.messages','TRUNCATE')")"
+  case "$out" in ("authid=false dml=true truncate=false") ok "P9 table rights" "pg_authid unreadable, DML on the store, no TRUNCATE";; (*) bad "P9 table rights" "${out:0:120}";; esac
+  out="$(tcp "select 'schema_create='||has_schema_privilege('public','CREATE')||' db_create='||has_database_privilege(current_database(),'CREATE')||' owned='||(select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relowner=(select oid from pg_roles where rolname=current_user))")"
+  case "$out" in ("schema_create=false db_create=false owned=0") ok "P10 no create, owns nothing" "no CREATE on schema or database, 0 relations owned in public";; (*) bad "P10 no create, owns nothing" "${out:0:120}";; esac
+  out="$(tcp "select 'member_of_admin='||pg_has_role(current_user,'$ADMIN_ROLE','MEMBER')")"
+  case "$out" in ("member_of_admin=false") ok "P11 cannot act as $ADMIN_ROLE" "pg_has_role(MEMBER)=false (SET SESSION AUTHORIZATION needs superuser or membership)";; (*) bad "P11 cannot act as $ADMIN_ROLE" "${out:0:120}";; esac
+  out="$(tcp "select 'admin_super='||rolsuper||' admin_createrole='||rolcreaterole from pg_roles where rolname='$ADMIN_ROLE'")"
+  case "$out" in ("admin_super=true admin_createrole=true") ok "P12 administration account intact" "$ADMIN_ROLE keeps superuser and createrole";; (*) bad "P12 administration account intact" "${out:0:120}";; esac
 
   if [ -n "${ADMIN_PW:-}" ]; then
     out="$(tcp_admin "$WHO")"
@@ -294,16 +294,6 @@ do_probe() {
   fi
   say "RESULT pass=$PASS fail=$FAIL"
   [ "$FAIL" -eq 0 ]
-}
-
-probe_deny() {  # $1 label, $2 sql
-  local out
-  out="$(tcp "$2")"
-  if printf '%s' "$out" | grep -qE '^(ERROR|FATAL):'; then
-    ok "$1" "refused: $(printf '%s' "$out" | head -n 1 | cut -c1-110)"
-  else
-    bad "$1" "NOT REFUSED: $(printf '%s' "$out" | head -n 1 | cut -c1-110)"
-  fi
 }
 
 case "$MODE" in

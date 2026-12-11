@@ -55,6 +55,41 @@ sous PG 18, requête de propriétaires mal formée, sonde exigeant le TLS là o�
 temporaire refusé car réservé, fonction `gen_random_bytes` absente du cœur). Trois l'auraient arrêté au moment
 de l'application. Aucun n'a atteint la production.
 
+## Corrections du soir (revue indépendante, 11/12 20:00Z)
+
+L'application du matin était correcte ; une revue indépendante a jugé les **scripts** insuffisamment sûrs pour
+être réexécutés (consignée en `[WARN]` sur le tableau de bord `postgres`). Corrigé le 11/12 entre 19:45Z et
+20:15Z :
+
+| Constat de la revue | Correction |
+|---|---|
+| `probe` exécutait de vraies instructions destructrices (`DROP DATABASE postgres`, `DROP TABLE conversations`, `ALTER SYSTEM`, `COPY TO PROGRAM`…) en attendant leur refus | plus aucune : la sonde lit l'état des privilèges (`has_table_privilege`, `has_parameter_privilege`, `pg_auth_members`, `has_schema_privilege`, `has_database_privilege`, `pg_has_role`, propriétaires) ; 14 vérifications, toutes en lecture, plus l'insertion annulée |
+| mot de passe d'administration dérivé de `md5(random())` — pas un générateur cryptographique | 32 octets de `/dev/urandom` (64 caractères hexadécimaux) générés **avant** toute modification, posés dans la même transaction ; valeur remplacée en production à 20:02:59Z |
+| `.env` réécrit sur place (`{ …; } >`), et un ALERT rendait quand même 0 | fichier temporaire dans le répertoire ignoré (même volume, vérifié), puis renommage sur `.env` ; tout échec rend 5 ; interdiction d'écrire un mot de passe venu d'un conteneur non standard |
+| mot de passe de la flotte non vérifié en précondition | C7 est bloquante : si le rôle de flotte ne s'authentifie pas par TCP, `apply` refuse |
+| retour arrière en plusieurs transactions ; terminaison de sessions noyée dans un `WHERE` | terminaison ciblée (backends clients de ce seul rôle), puis **une** transaction : RÉVOKE, `DROP ROLE`, renommage, mot de passe |
+| tout `ERROR` compté comme un refus | disparaît avec la sonde destructive ; les sorties sont comparées à des chaînes attendues |
+| superutilisateur temporaire pouvant survivre à une interruption | `trap … EXIT` dans `apply` et `rollback`, `DROP IF EXISTS` au départ, réutilisation en retour arrière |
+
+Répétition complète du script corrigé, sur un conteneur jetable portant le schéma de production (structure
+seule) : `check` 8/8, `apply` 10/10, `probe` 14/14, `rollback` avec une session de flotte ouverte (1 session
+arrêtée, 0 restante), état final identique à la référence ; le mot de passe généré n'apparaît dans aucun
+journal. Puis en production, avec le script corrigé : `status` cohérent, `probe` 14/14, `store_admin`
+s'authentifie en TLS avec le mot de passe stocké.
+
+Nouveau script : `scripts/security/rotate-store-admin-password.sh` — rotation du mot de passe
+d'administration : génération `/dev/urandom` **dans** le conteneur, preuve par TCP, stockage atomique, refus de
+l'ancienne valeur démontré ; `--check` vérifie la valeur stockée sans rien changer.
+
+**Incident de répétition, consigné** : mon harnais de répétition a omis `PG_CONTAINER`, donc quatre passages de
+rotation ont porté sur la **production** au lieu du conteneur jetable — le mot de passe d'administration a
+changé quatre fois, chaque fois vers une valeur CSPRNG, tandis que `.env` gardait l'ancienne (le harnais
+écrivait dans son fichier de répétition). Rien d'autre n'a été touché : aucune session d'administration
+ouverte (le seul processus portant ce nom est le lanceur de réplication logique), les sièges sont restés sur
+`unified_store` (58 sessions), aucune coupure de service partagé. La rotation de 20:02:59Z a remis la base et
+`.env` d'accord. Deux verrous ajoutés pour que ce chemin ne se rouvre pas : `--env-file` sans `PG_CONTAINER`
+est refusé, et un `apply` qui nomme un autre conteneur que `postgres_production` est refusé avant l'écriture.
+
 ## Conséquences pour l'exploitation
 
 | Opération | Compte à utiliser |
@@ -75,8 +110,9 @@ de l'application. Aucun n'a atteint la production.
 ## Vérifier à tout moment
 
 ```bash
-bash myia_postgres/scripts/security/apply-5072-step1-production.sh status   # rôles, droits, propriétaires, sessions
-bash myia_postgres/scripts/security/apply-5072-step1-production.sh probe    # 22 vérifications, dont 18 élévations
+bash myia_postgres/scripts/security/apply-5072-step1-production.sh status          # rôles, droits, propriétaires, sessions
+bash myia_postgres/scripts/security/apply-5072-step1-production.sh probe           # 14 vérifications, en lecture seule
+bash myia_postgres/scripts/security/rotate-store-admin-password.sh --check         # le mot de passe stocké ouvre-t-il encore ?
 ```
 
 Le balayage des 12 h porte la même garde (section « 2c. ROLES ») : `fleet_role_super=false` attendu.
@@ -89,7 +125,8 @@ bash myia_postgres/scripts/security/apply-5072-step1-production.sh rollback
 
 Il retire les droits, arrête les sessions ouvertes sous `unified_store` (une requête en échec par session ;
 elles vivent moins de 3 minutes), supprime ce rôle, renomme `store_admin` en `unified_store` et lui rend le mot
-de passe de la flotte. Testé le 2026-12-11 sur la copie du schéma de production, avec une session ouverte.
+de passe de la flotte — les révocations, la suppression, le renommage et le mot de passe forment **une seule
+transaction**. Testé le 2026-12-11 sur la copie du schéma de production, avec une session ouverte.
 Après un retour arrière, la ligne `STORE_ADMIN_PASSWORD` de `.env` n'est plus valable : la retirer.
 
 ## Scripts
@@ -97,5 +134,6 @@ Après un retour arrière, la ligne `STORE_ADMIN_PASSWORD` de `.env` n'est plus 
 | Fichier | Rôle |
 |---|---|
 | `scripts/security/apply-5072-step1.sh` | le changement, exécuté **dans** le conteneur : `check`, `apply`, `status`, `probe`, `rollback` |
-| `scripts/security/apply-5072-step1-production.sh` | le lanceur depuis l'hôte : alimente le conteneur sur son entrée standard, ne montre jamais le mot de passe, l'écrit dans `.env` uniquement si `apply` réussit, refuse un `.env` que git n'ignore pas |
+| `scripts/security/apply-5072-step1-production.sh` | le lanceur depuis l'hôte : alimente le conteneur sur son entrée standard, ne montre jamais le mot de passe, l'écrit dans `.env` par renommage uniquement si `apply` réussit, refuse un `.env` que git n'ignore pas et un `apply` visant un autre conteneur |
+| `scripts/security/rotate-store-admin-password.sh` | rotation du mot de passe d'administration (`--check` en lecture seule) |
 | `scripts/security/dryrun-option-c-5072.sh` | l'essai à blanc du 05/12 (conteneur jetable uniquement) |
