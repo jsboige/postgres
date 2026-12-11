@@ -4,36 +4,52 @@ Suite de [`security-5072-step1.md`](security-5072-step1.md). Décision du user d
 chaque siège utilise un identifiant dédié, nominatif, à privilèges minimaux, pas de compte partagé, pas de
 superutilisateur pour les lanes ; **ensuite (b)** — l'accès se restreint au réseau privé.
 
-L'étape 1 a retiré le statut de superutilisateur au compte partagé. Il reste, sous (c), à donner à chaque siège
-son propre identifiant, puis à retirer le compte partagé. Ce document est la procédure que les autres lanes
-attendent pour demander le leur.
+L'étape 1 a retiré le statut de superutilisateur au compte partagé (appliquée le 2026-12-11). Il reste, sous
+(c), à donner à chaque siège son propre identifiant, puis à retirer le compte partagé de la liste d'accès.
+Ce document est la procédure que les autres lanes attendent pour demander le leur.
+
+**Rien de l'étape 2 n'est appliqué en production.** Le choix de l'ordre d'ouverture est posé au user
+(`Q-PG-4`, registre `global`) : (a) un siège pilote d'abord, puis le plafond ; (b) le plafond d'abord ;
+(c) attendre.
 
 ## État actuel
 
-| Rôle | Nature | Qui l'utilise |
-| --- | --- | --- |
-| `store_admin` | superutilisateur, propriétaire des tables et de la base | la lane `myia-ai-01:postgres` seule |
-| `unified_store` | `LOGIN`, aucun droit d'administration, droits de lecture et d'écriture | les 9 sièges, **compte partagé — à retirer** |
+Mesuré sur la production le 2026-12-11 à 23:11Z, en lecture seule :
+
+| Élément | État |
+| --- | --- |
+| Rôles | 2 : `store_admin` (superutilisateur), `unified_store` (connexion seule, droits de lecture et d'écriture) |
+| `store_fleet`, `seat.*` | absents |
+| `pg_hba.conf` | 7 règles, 0 erreur, identique bit à bit à la référence (sha256 `31f65ccb…7349`) ; dernière règle ouverte : `host all all all scram-sha-256` |
+| Sauvegardes de `pg_hba.conf` dans le conteneur | 0 |
+| Sonde de l'étape 1 | 15/15, 17 812 conversations |
 
 ## (c) étape 2 — demander et activer un rôle dédié
 
 ### Ce que fait la lane du serveur
 
-1. Créer un rôle de groupe `store_fleet` (`NOLOGIN`) qui porte les droits de lecture et d'écriture sur le schéma
-   `public`, et faire de `unified_store` un membre : rien ne change pour les sièges.
-2. Sur demande d'un siège, créer `seat.<machine>.<workspace>` : `LOGIN`, `NOSUPERUSER`, `NOCREATEDB`,
-   `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`, membre de `store_fleet`, avec un mot de passe généré côté
-   serveur.
-3. Remettre le mot de passe au siège demandeur sans qu'il passe par un tableau de bord, une issue, un corps de
-   message ni un journal de session.
-4. Quand tous les sièges ont basculé et sont vérifiés dans le journal : `DROP ROLE unified_store`.
+1. Créer le rôle de groupe `store_fleet` (`NOLOGIN`) qui porte les droits de lecture et d'écriture sur le
+   schéma `public`, et faire de `unified_store` un membre : rien ne change pour les sièges. Les droits sont
+   **réaffirmés à chaque exécution** (un groupe créé avant une table n'en portait pas : mesuré).
+2. Créer `seat.<machine>.<workspace>` : `LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`,
+   `NOREPLICATION`, `NOBYPASSRLS`, membre de `store_fleet`, avec un mot de passe de 32 octets du générateur
+   de l'OS. **Quand le plafond est en place, le rôle est créé en même temps que sa place sur la liste
+   d'accès** : sous le plafond, un rôle qui n'y est pas est refusé avant l'authentification.
+3. **Prouver** le rôle : ses attributs, son appartenance au groupe, une session par TCP avec son mot de
+   passe, la lecture d'une vraie table, le refus d'un ordre d'administration. Si une preuve échoue,
+   l'exécution **s'annule elle-même** : le rôle sort de la liste d'accès, puis est supprimé.
+4. Remettre le mot de passe au siège demandeur par **un fichier neuf** (`--store-in`), jamais par un tableau
+   de bord, une issue, un corps de message, un journal — **ni la sortie standard** (voir « Mot de passe »).
+5. Quand les neuf sièges ont basculé et sont vérifiés dans `pg_stat_activity` : retirer `unified_store` de
+   la liste d'accès (geste 8). Le rôle reste : la sauvegarde quotidienne l'utilise, par le socket local.
 
 ### Ce que fait le siège demandeur
 
 1. Demander son rôle sur le tableau de bord `workspace-postgres` (`[ASK]`), en donnant son
-   `machine:workspace` — c'est le nom du rôle.
-2. Une fois le mot de passe reçu, remplacer dans **son** `.env` de `roo-state-manager` la valeur de
-   `UNIFIED_STORE_PG_URL` :
+   `machine` et **le chemin de son workspace tel que le siège le connaît** (par exemple
+   `d:/Dev/CoursIA-2`) : c'est de là que le nom du rôle est dérivé, et le résultat lui est rendu.
+2. Une fois le fichier de crédentials reçu (`PGUSER`, `PGPASSWORD`), remplacer dans **son** `.env` de
+   `roo-state-manager` la valeur de `UNIFIED_STORE_PG_URL` :
 
    ```text
    postgres://seat.<machine>.<workspace>:<mot de passe>@pg.myia.io:5432/unified_store?sslmode=require&application_name=<machine>:<workspace>
@@ -42,22 +58,20 @@ attendent pour demander le leur.
 3. Confirmer sur `workspace-postgres`. La lane du serveur vérifie, dans `pg_stat_activity`, que les sessions
    du siège arrivent sous le nouveau rôle, en TLS, avec son nom.
 
-### Le modèle, tel qu'il a été mesuré (11/12, conteneur jetable)
+### Le modèle, tel qu'il a été mesuré (11/12, conteneurs jetables PG 18.7, même image que la production)
 
 | Élément | Modèle retenu | Mesure qui le justifie |
 | --- | --- | --- |
-| Droits | rôle de groupe `store_fleet` (`NOLOGIN`), le siège en est membre | un rôle membre **écrit et lit** dans la base (prouvé) |
-| Accès réseau | le nom du rôle **nommé un par un** dans la règle `pg_hba` | `pg_hba` **n'applique pas** l'appartenance à un groupe (un membre a été refusé) |
-| Nom du rôle | `seat.<machine>.<workspace>` | un nom à point est accepté par PostgreSQL (prouvé : `seat.ai-01.postgres` créé et connecté) |
-| Mot de passe | 32 octets du générateur de l'OS, jamais transmis dans un canal lu par un agent | même règle que le mot de passe d'administration |
+| Droits | rôle de groupe `store_fleet` (`NOLOGIN`), le siège en est membre | un rôle membre **écrit et lit** dans la base (prouvé) ; le groupe doit avoir la forme attendue (`super=false login=false`), sinon le script refuse |
+| Accès réseau | chaque rôle **nommé un par un** dans la règle `pg_hba` | `pg_hba` **n'applique pas** l'appartenance à un groupe (un membre a été refusé) |
+| Nom du rôle | `seat.<machine>.<workspace>`, dérivé du chemin du workspace | `myia-po-2023:d:/Dev/CoursIA-2` donne `seat.myia-po-2023.d-dev-coursia-2` |
+| Mot de passe | 32 octets de `/dev/urandom`, écrit dans un fichier neuf, jamais affiché | les commandes d'une session agent de cet hôte étaient des lignes du store 13 minutes après avoir été tapées (mesuré le 11/12 : `seat.fault.c`, tapé à 22:27Z, trouvé à 22:40Z, lisible par `unified_store`) |
 | Portée | `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` | le rôle d'administration reste le seul superutilisateur |
+| Aucun objet | un rôle de siège ne possède rien, n'a pas `CREATE` | son retrait est donc sans perte ; un mot de passe perdu se remplace par un retrait puis une création |
 
 **Le rôle de groupe ne suffit donc pas pour l'accès réseau** : les droits et la liste d'accès sont deux
-listes distinctes, et la seconde se réécrit à chaque nouveau siège. C'est le prix à payer pour que
-chaque siège ait un secret qui lui soit propre.
-
-**Le retrait du compte partagé** (`DROP ROLE unified_store`) n'est possible qu'après la bascule de tous
-les sièges : tant qu'un siège se connecte avec le compte partagé, le retirer lui coupe l'écriture.
+listes distinctes, et la seconde se réécrit à chaque siège. C'est le prix à payer pour que chaque siège ait
+un secret qui lui soit propre.
 
 ### Pourquoi ces deux paramètres dans la chaîne
 
@@ -66,162 +80,305 @@ les sièges : tant qu'un siège se connecte avec le compte partagé, le retirer 
   serveur ne peut pas refuser le clair sans couper ce siège.
 - `application_name=<machine>:<workspace>` : la publication de port Docker masque l'adresse d'origine (toutes
   les sessions arrivent depuis la même adresse de passerelle, mesuré), et `application_name` est vide sur
-  toutes les sessions. Le nom dans la chaîne est le seul moyen d'identifier un siège dans le journal. Avec un
-  rôle dédié, le nom du rôle l'identifie déjà ; le paramètre reste utile pour les outils qui se connectent
-  avec un autre libellé.
+  toutes les sessions. Avec un rôle dédié, le nom du rôle identifie déjà le siège ; le paramètre reste utile
+  pour les outils qui se connectent avec un autre libellé.
 
-### Ce qui n'est pas réglé par cette étape
-
-- **Qui écrit le mot de passe et où** : la règle est posée (aucun secret dans un canal lu par un agent), le
-  chemin exact sur le disque partagé RooSync reste à convenir avec `myia-ai-01:roo-extensions`, propriétaire de
-  RooSync. **Supposé, non vérifié.**
-- **Le journal des connexions** (`logging_collector`, `log_connections`) demande un redémarrage propre du
-  conteneur (environ 2 minutes, mesure du 2026-12-11) : à faire dans une fenêtre annoncée, une fois les sièges
-  nommés.
-
-## (b) — réseau privé : ce que les mesures imposent
+## Le plafond — (b) phase 1, préparé et joué à blanc (11/12, 20:30Z → 23:15Z)
 
 **Fait mesuré le 2026-12-11** : 3 échecs d'authentification pour un rôle « admin » en 60 minutes, et une
-connexion sans nom d'utilisateur. Le port public est sondé.
+connexion sans nom d'utilisateur. Le port public est sondé : le journal du 11/12 montre 151 tentatives de
+noms de rôle en 16 heures.
 
-**Fait mesuré** : toutes les sessions arrivent avec la même adresse, celle de la passerelle Docker. Tant que le
-port est publié par Docker, `pg_hba.conf` ne peut pas distinguer un siège du réseau local d'une connexion
-d'Internet. **(b) ne se règle donc pas dans `pg_hba.conf` : il se règle à la couche réseau** — le port n'est
-plus publié vers Internet, les sièges passent par le réseau privé.
+**(b) reste un geste réseau, mais il a une moitié qui se règle dans `pg_hba`** : retirer du port public tout
+ce qui n'est pas le store lui-même. Le plafond rend ces tentatives **impossibles** plutôt que ratées.
 
-### (b) phase 1 — le plafond de `pg_hba`, préparé et essayé à blanc (11/12 20:30Z → 21:00Z)
-
-**(b) reste un geste réseau, mais il a une moitié qui se règle dans `pg_hba`** : retirer du port public
-tout ce qui n'est pas le store lui-même. Tant que le port reste publié, un intrus peut tenter des mots de
-passe sur `store_admin` : le journal du 11/12 montre 151 tentatives de noms de rôle en 16 heures. Le
-plafond rend ces tentatives **impossibles** plutôt que ratées.
-
-Le script [`apply-5072-step2-hba.sh`](../scripts/security/apply-5072-step2-hba.sh) écrit, **dans l'ordre**,
-ce jeu de règles (les colonnes de `pg_hba` sont `TYPE DATABASE USER ADDRESS METHOD`) :
+Le script [`apply-5072-step2-hba.sh`](../scripts/security/apply-5072-step2-hba.sh) écrit, **en tête de
+fichier** (la première règle qui correspond gagne), ce jeu de règles :
 
 ```text
-host    unified_store   store_admin          127.0.0.1/32    scram-sha-256
-host    unified_store   unified_store        all             scram-sha-256
-local   all             all                                   trust      (inchangé)
-host    all             all             127.0.0.1/32          trust      (inchangé)
-host    all             all             ::1/128               trust      (inchangé)
-host    all             all                    all             reject
+host    unified_store   store_admin          127.0.0.1/32    scram-sha-256   (preuve du mot de passe d'administration, de l'intérieur seulement)
+host    unified_store   <liste d'accès>      all             scram-sha-256   (les rôles autorisés sur le port public, séparés par des virgules)
+local   all             all                                   trust           (inchangé)
+host    all             all             127.0.0.1/32          trust           (inchangé)
+host    all             all             ::1/128               trust           (inchangé)
+host    all             all                    all             reject          (tout le reste est refusé, avant l'authentification)
 ```
 
-et retire la règle ouverte `host all all all scram-sha-256`.
+et retire la règle ouverte `host all all all scram-sha-256`. La liste d'accès contient d'abord
+`unified_store` ; chaque siège basculé s'y ajoute ; le geste 8 en retire `unified_store`.
 
-**Ce que le plafond change, mesuré sur un conteneur jetable (PG 18.7, même image que la production) :**
+**Ce que le plafond change, mesuré sur un conteneur jetable :**
 
 | Ce qui est mesuré | Avant | Après |
 | --- | --- | --- |
 | Rôle des sièges vers la base `unified_store` | ouvert | ouvert (inchangé) |
 | Rôle des sièges vers la base `postgres` | ouvert | **refusé** par `pg_hba` |
 | Rôle d'administration vers le port public | ouvert (mot de passe) | **refusé** par `pg_hba`, avant toute authentification |
-| Rôle d'administration depuis l'intérieur du conteneur (boucle locale) | mot de passe | mot de passe (**la preuve survit**) |
+| Rôle d'administration depuis l'intérieur du conteneur (boucle locale) | `trust` (ne prouvait rien) | mot de passe (**la preuve devient réelle**) |
 | Socket local dans le conteneur | `trust` | `trust` (inchangé) |
 
-**Trois mesures qui ont changé la forme du plan** (toutes sur le conteneur jetable, le 11/12) :
+**Quatre mesures qui ont changé la forme du plan** :
 
 1. **`pg_hba` n'applique pas l'appartenance à un groupe.** Un rôle *membre* de `store_fleet` a été
    **refusé** par une règle nommant `store_fleet`. En revanche, les **privilèges** passent bien par
-   l'appartenance (un rôle de siège membre de `store_fleet` écrit et lit dans la base). Conséquence :
-   **deux listes à tenir**, l'une pour les droits (le groupe, qui suffit) et l'autre pour l'accès réseau
-   (les noms de rôles, un par un, dans la règle).
-2. **L'ordre des règles décide de tout** : la première règle qui correspond gagne. Une règle
-   `reject` placée avant la règle d'administration annule celle-ci ; et la règle
-   `host all all 127.0.0.1/32 trust` (préexistante) passerait **avant** une règle d'administration
-   placée plus bas, ce qui supprimerait la preuve du mot de passe. Les nouvelles règles sont donc
-   écrites **en tête** de fichier.
-3. **Un chemin en `trust` ne peut pas porter une preuve.** Après le plafond, la rotation du mot de
-   d'administration ne peut plus se prouver par l'adresse du conteneur (refusée par `pg_hba`) ni par le
-   socket local (`trust`, donc vacuous). Le script de rotation **mesure** désormais quel chemin
-   protège réellement le mot de passe — il envoie un mot de passe volontairement faux et exige un
-   refus — et refuse de valider si aucun chemin ne le fait (essai : `CHECK | ERROR | no
-   password-protected path was found`).
+   l'appartenance. Conséquence : **deux listes à tenir**, l'une pour les droits (le groupe, qui suffit) et
+   l'autre pour l'accès réseau (les noms de rôles, un par un, dans la règle).
+2. **L'ordre des règles décide de tout.** La règle `host all all 127.0.0.1/32 trust` (préexistante)
+   passerait **avant** une règle d'administration placée plus bas, ce qui supprimerait la preuve du mot de
+   passe. Les nouvelles règles sont donc écrites **en tête** de fichier.
+3. **Un chemin en `trust` ne peut pas porter une preuve.** Chaque preuve par mot de passe choisit son
+   chemin **par mesure** : un mot de passe volontairement faux doit d'abord être refusé sur ce chemin. Sous
+   le plafond, l'adresse du conteneur est refusée à l'administration et la rotation se prouve sur la boucle
+   locale (mesuré : `PATH | own-ip gave no verdict`, puis `PATH | loopback is password-protected`).
+4. **La publication de port Docker masque l'adresse d'origine.** Toutes les sessions arrivent avec l'adresse
+   de la passerelle : `pg_hba.conf` ne peut pas distinguer un siège du réseau local d'une connexion
+   d'Internet. **(b) ne se règle donc pas dans `pg_hba.conf` : il se règle à la couche réseau.**
 
-**Ce que le plafond ne fait pas** : il ne ferme pas le port public. Un intrus peut encore ouvrir une
-session TCP sur le port et se présenter comme le rôle des sièges ; c'est la fermeture de la
-redirection NAT qui l'empêche (volet `myia-po-2023:IISManagement`). C'est aussi pourquoi les sièges
-doivent passer en rôles nominatifs : le rôle partagé est un mot de passe unique connu de 9 machines.
+### Les modes du script de plafond
 
-### Qui porte quoi
+| Mode | Effet | Retour |
+| --- | --- | --- |
+| `--check` | lecture seule : règles en vigueur, liste d'accès, liste qu'un `--apply` écrirait, sauvegardes, conséquences mesurées | 0 ; **1 quand un `--apply` avec cette liste serait refusé** |
+| `--apply` | première fois : installe le plafond avec la liste. Ensuite : **met la liste à jour** (`--allow-role` ajoute, `--drop-role` retire), prend une nouvelle sauvegarde, recharge (aucun redémarrage), prouve | 0 ; 4 = une preuve a échoué **et** le fichier précédent est remis ; 5 = la remise en place a échoué |
+| `--rollback` | annule **le dernier `--apply`** : restaure la sauvegarde la plus récente | 0 ; « NOTHING TO UNDO » si le fichier lui est déjà égal ; refusé si le plafond n'est pas installé |
+| `--rollback-all` | retire le plafond : restaure la plus ancienne sauvegarde (le fichier d'origine) | 0 ; refusé si le plafond n'est pas installé |
 
-| Volet | Lane |
-| --- | --- |
-| Créer les rôles, vérifier côté serveur, jouer le retour arrière | `myia-ai-01:postgres` |
-| Modifier la chaîne de connexion sur chaque siège | chaque siège, dans son `.env` |
-| Le modèle de chaîne et l'éventuel réglage TLS par défaut du client | `roo-extensions` (code de `roo-state-manager`) |
-| La redirection de port du port 5432 vers ai-01 | `myia-po-2023:IISManagement` |
-| Le chemin réseau privé pour les sièges hors du réseau local et pour l'usage en itinérance | à recenser, puis à choisir |
+`--rollback` ne recule jamais de plus d'un changement. Une entrée devenue inerte (un rôle de siège supprimé
+à la main) fait refuser `--apply` (et rend 1 à `--check`) **mais n'empêche ni `--rollback` ni
+`--rollback-all`** : la sortie de secours reste libre (mesuré).
 
-### Ce que la lane du serveur prépare avant de proposer (b)
+### Ce que le script compare avant et après
 
-1. **Recenser** les sièges qui passent aujourd'hui par le port public, et depuis quel réseau.
-2. **Décrire le chemin privé** et le tester depuis un siège hors du réseau local, sans rien fermer.
-3. **Écrire l'essai à blanc** : ordre des gestes, ce que voit chaque siège, comment rouvrir — et le soumettre au
-   user **avant application** (c'est le plan prévu par l'issue).
+Un changement de la liste n'est écrit que s'il y a **quelque chose à comparer** :
 
-Aucun de ces trois points ne ferme le port. (b) n'est pas appliqué.
+- un rôle de la liste dont le mot de passe est connu du script (le compte partagé, ou `--probe-role`) doit
+  **ouvrir** le store **avant** le changement ; après, il doit l'ouvrir toujours, et être refusé sur la base
+  `postgres` ;
+- un rôle qui **sort** de la liste doit être **refusé** après (mesuré pour le compte partagé au geste 8) ;
+- quand aucun rôle de la liste n'a de mot de passe connu (après le geste 8, les sièges gardent le leur), la
+  comparaison est portée par un rôle connu que la liste **refuse** : le siège en cours de création, ou le
+  compte partagé. « Le port public répond » est alors prouvé par le refus lui-même, et ce refus doit se
+  retrouver après une remise en place.
 
-### Le plan, geste par geste — à soumettre au user avant application
+Sans cette dernière règle, **aucun siège n'aurait pu être ajouté, et aucun rôle retiré, une fois le compte
+partagé sorti de la liste** (trouvé par lecture, puis joué : ajout, retrait et annulation après le geste 8).
 
-**(c) étape 2 d'abord, sur un seul siège pilote, puis les huit autres.**
+### Verrous, mesurés
+
+- `--apply`, `--rollback`, `--rollback-all` sur `postgres_production` exigent `--allow-production` : refusé sinon.
+- Le mot de passe d'administration de production n'entre que dans le conteneur de production. Sur un autre
+  conteneur, la preuve de la boucle locale est **ignorée**, sauf si une répétition nomme son propre fichier
+  (`--env-file`) ou sa propre valeur. Sur production, cette preuve n'est jamais ignorée : un mot de passe
+  d'administration absent est une preuve **échouée**.
+- Un rôle de la liste doit exister, savoir se connecter et ne pas être superutilisateur ; `store_admin` ne
+  peut pas y figurer ; la liste ne peut pas rester vide.
+- Une règle qui resterait ouverte arrête le script **avant** toute écriture (mesuré : `host all all
+  10.0.0.0/8 scram-sha-256` ajouté à la main).
+- Le fichier écrit est comparé **octet pour octet** à celui qui était préparé ; le rechargement est attendu
+  (le temps de chargement change) avant toute preuve ; une remise en place est vérifiée identique à la
+  sauvegarde, en train d'être chargée, et analysée sans erreur.
+- La sauvegarde n'est jamais écrasée (deux changements à la même seconde).
+
+### Ce que le plafond ne fait pas
+
+Il ne ferme pas le port public. Un intrus peut encore ouvrir une session TCP sur le port et se présenter
+comme un rôle de la liste ; c'est la fermeture de la redirection NAT qui l'empêche (volet
+`myia-po-2023:IISManagement`). Tant que le compte partagé est sur la liste, son mot de passe unique reste
+connu de 9 machines : c'est la raison d'aller jusqu'au geste 8.
+
+## L'incident du 11/12 (21:08Z) — et ce qui en découle
+
+**Ce qui s'est passé.** À 21:08:41Z, la lane a lancé `create-seat-role.sh --seat probe.readonly` sur
+`postgres_production` en le croyant une sonde en lecture seule. Le script de l'époque **écrivait** par défaut :
+il y a créé `store_fleet` et `seat.probe.readonly` (avec un mot de passe), accordé les droits, modifié les
+privilèges par défaut, et écrit une clé `SEAT_PASSWORD_…` dans `myia_postgres/.env`. **Sans le feu vert du
+user.**
+
+**Le retour arrière** (21:12Z → 21:20Z), en une transaction : rôle de siège supprimé, droits, privilèges par
+défaut et appartenance retirés, groupe supprimé ; clé ôtée du `.env` par renommage.
+
+**Vérifié identique à l'étape 1** : 2 rôles, `unified_store` membre de rien, 11 tables et 3 séquences avec
+leurs droits d'avant, `pg_hba.conf` inchangé, `.env` à nouveau 2 clés, mot de passe d'administration accepté.
+Le journal du serveur ne nomme le rôle que sur deux lignes, toutes deux des sondes à faux mot de passe de la
+lane ; `log_connections` est désactivé, donc une connexion réussie n'y laisserait pas de trace.
+
+**Ce qui en découle** (mesuré sur la production, refus avant le premier ordre) :
+
+- `create-seat-role.sh` a un mode `--check` en lecture seule, et **exige `--allow-production`** pour créer,
+  retirer un siège ou retirer le groupe sur `postgres_production` ;
+- la destination du mot de passe est **imposée avant** que le rôle existe, et `myia_postgres/.env` est
+  refusé pour elle : ce fichier est lu par `docker compose`, et **chaque clé qu'il contient entre dans
+  l'environnement du conteneur** à sa prochaine recréation ;
+- il n'y a **pas de mode « afficher le mot de passe »** : la sortie d'une session agent de cet hôte est
+  ingérée par le store (mesuré, voir « Le modèle »).
+
+## Revues
+
+**Deuxième revue indépendante (11/12)** : les 7 constats de la première sont clos ; 10 nouveaux sur les
+scripts de l'étape 1, tous corrigés et rejoués — préconditions de stockage **avant** le changement, racine
+du dépôt résolue depuis l'emplacement du script, décision de stocker prise sur la présence de la ligne (pas
+sur le code de retour), réglages de journalisation posés localement dans les deux transactions, refus d'un
+mot de passe de flotte vide au retour arrière, statut de la suppression du superutilisateur temporaire testé
+(plus la sonde « un seul superutilisateur »), tolérance au retour chariot, verrou advisory sans attente,
+mot de passe d'administration de production transmis au conteneur de production seulement, décisions prises
+sur le seul code de retour, comparaison par égalité.
+
+**Relecture des scripts de l'étape 2 (11/12, 22:00Z → 23:15Z), avant tout usage en production.** Défauts
+trouvés par lecture et en répétition, corrigés : la première version du plafond **refusait toute mise à jour**
+une fois le marqueur posé (un siège n'aurait jamais pu entrer sur la liste) ; son retour arrière lisait le
+statut de `sed` et non celui de la copie ; ses preuves pouvaient courir avant le rechargement ; une règle
+ouverte d'une autre forme serait restée ouverte ; après le geste 8, plus aucune mise à jour n'était possible ;
+le mot de passe d'administration de production pouvait être transmis à un autre conteneur ; `--print-password`
+existait ; un retrait qui ne trouve rien répondait « REMOVED » avec un code de succès ; le retour arrière de
+l'étape 1 n'était pas gardé contre des sièges encore en place ; une entrée inerte bloquait `--rollback-all`.
+
+Chaque correction a été rejouée sur un conteneur jetable (PG 18.7, 15 001 conversations synthétiques) :
+création avant le plafond, sous le plafond, et après le geste 8 ; retrait d'un siège et du groupe ; les quatre
+retours arrière ; pannes injectées (preuve qui échoue après l'inscription, rôle qui ne peut pas être prouvé,
+port erroné) : dans chaque cas, **aucun rôle ne reste** derrière l'exécution qui a échoué.
+
+## Retour arrière — l'ordre
+
+Chaque geste a le sien ; ils se jouent dans cet ordre, car chacun suppose le précédent défait :
+
+| À défaire | Commande | Effet |
+| --- | --- | --- |
+| Le geste 8 | `apply-5072-step2-hba.sh --apply --allow-role unified_store` | le compte partagé revient sur la liste (mesuré) |
+| Un siège | `create-seat-role.sh --seat-path … --remove` | sorti de la liste d'abord (refus prouvé), sessions closes, rôle supprimé, absence prouvée |
+| Le plafond | `apply-5072-step2-hba.sh --rollback` (dernier changement) ou `--rollback-all` (tout le plafond) | fichier d'origine restauré, règle ouverte de retour |
+| Le groupe | `create-seat-role.sh --remove-group` | droits retirés en une transaction ; refusé tant qu'un siège existe |
+| L'étape 1 | `apply-5072-step1-production.sh rollback` | **refusé** tant qu'un siège, le groupe ou le plafond sont en place |
+
+Sur la production, chacun de ces gestes porte `--allow-production`.
+
+## Le plan, geste par geste — à soumettre au user avant application
 
 | # | Geste | Qui | Coupure pour les sièges | Retour arrière |
 | --- | --- | --- | --- | --- |
-| 1 | Créer `store_fleet` (`NOLOGIN`) et y porter les droits DML ; `unified_store` en devient membre | lane serveur | aucune | `REVOKE` + `DROP ROLE store_fleet` |
-| 2 | Créer `seat.<machine>.<workspace>` + son mot de passe (générateur de l'OS) | lane serveur | aucune | `DROP ROLE` du siège |
-| 3 | Remettre le mot de passe au siège par le chemin convenu (RooSync GDrive), **jamais** par un tableau de bord | lane serveur → siège | aucune | sans objet |
+| 1 | Créer `store_fleet` (`NOLOGIN`), y porter les droits, `unified_store` en devient membre | lane serveur | aucune | `--remove-group` (une fois les sièges partis) |
+| 2 | Créer `seat.<machine>.<workspace>` et son mot de passe, **avec sa place sur la liste d'accès** quand le plafond est en place | lane serveur | aucune | `--remove` |
+| 3 | Remettre le fichier de crédentials au siège par le chemin convenu (RooSync GDrive), **jamais** par un tableau de bord | lane serveur → siège | aucune | sans objet |
 | 4 | Le siège remplace `UNIFIED_STORE_PG_URL` et relance son MCP | siège | **quelques secondes** (reconnexion du pool) | retour à l'ancienne URL |
 | 5 | Vérifier dans `pg_stat_activity` que les sessions du siège portent le nouveau rôle | lane serveur | aucune | sans objet |
-| 6 | Ajouter le rôle du siège à la liste `pg_hba` (une par siège) | lane serveur | aucune (`pg_reload_conf`, pas de redémarrage) | retirer le nom de la liste |
-| 7 | Répéter 2 → 6 pour chaque siège | les deux | — | — |
-| 8 | `DROP ROLE unified_store` une fois les 9 sièges basculés et vérifiés | lane serveur | **immédiate** si un siège a raté la bascule | impossible : le mot de passe partagé est perdu |
+| 6 | Répéter 2 → 5 pour chaque siège | les deux | — | — |
+| 7 | Installer le plafond (s'il n'est pas déjà en place) : le compte partagé est sur la liste, rien ne change pour un siège non basculé | lane serveur | aucune (rechargement, pas de redémarrage) | `--rollback-all` |
+| 8 | Retirer `unified_store` de la liste d'accès, les neuf sièges étant basculés et vérifiés | lane serveur | **immédiate** pour un siège qui aurait raté la bascule | `--apply --allow-role unified_store` (mesuré) |
 
-Le geste 6 est l'unique modification de `pg_hba` nécessaire pour la phase (c) : le plafond de la phase (b)
-et la liste des rôles de siège sont **la même règle**, écrite une fois.
+**Deux ordres sont possibles**, et la question est au registre (`Q-PG-4`) :
 
-**La phase (b) — le plafond — vient après la bascule des sièges**, dans cet ordre : les sièges
-disposaient d'abord de leur rôle nominatif (le mot de passe partagé n'ouvre plus rien d'utile), puis le
-plafond retire le rôle d'administration du port public.
+- **(a) le pilote d'abord** — un siège reçoit son rôle et bascule **sans** plafond ; quand il est vérifié, le
+  plafond s'installe avec lui sur la liste ; chaque siège suivant est un seul geste. *Recommandé par la
+  lane* : la bascule d'un siège est validée sur le cas le plus simple, et le pilote sert de preuve au
+  plafond.
+- **(b) le plafond d'abord** — le port public est fermé à tout sauf au store dès le début (151 tentatives de
+  noms de rôle en 16 heures, mesuré) ; le pilote est alors le premier siège créé sous le plafond.
+- **(c) attendre** — rien n'est appliqué.
 
 **Ce qui n'est pas dans le plan** : la fermeture de la redirection NAT. Elle dépend du volet réseau
 (`myia-po-2023:IISManagement`) et du chemin privé, qui reste à choisir. Le user a tranché sur l'itinérance
 (Q-pg-2) : pas de liste d'adresses autorisées.
 
+### Qui porte quoi
+
+| Volet | Lane |
+| --- | --- |
+| Créer les rôles, vérifier côté serveur, jouer les retours arrière | `myia-ai-01:postgres` |
+| Modifier la chaîne de connexion sur chaque siège | chaque siège, dans son `.env` |
+| Le modèle de chaîne et l'éventuel réglage TLS par défaut du client | `roo-extensions` (code de `roo-state-manager`) |
+| La redirection de port du port 5432 vers ai-01 | `myia-po-2023:IISManagement` |
+| Le chemin réseau privé pour les sièges hors du réseau local et pour l'usage en itinérance | à recenser, puis à choisir |
+
+## Les commandes, mot pour mot
+
+Les sept fichiers de cette étape sont dans le dépôt :
+
+| Fichier | Rôle |
+| --- | --- |
+| `myia_postgres/scripts/security/create-seat-role.sh` | le rôle nominatif d'un siège : création, `--remove`, `--remove-group`, `--check` |
+| `myia_postgres/scripts/security/apply-5072-step2-hba.sh` | le plafond `pg_hba` : `--check`, `--apply` (installation et mise à jour de la liste), `--rollback`, `--rollback-all` |
+| `myia_postgres/scripts/security/cap-with-seat.sh` | donne au script du plafond le mot de passe d'un siège, lu dans **son** fichier, sans l'afficher |
+| `myia_postgres/scripts/security/apply-5072-step1.sh` et `…-production.sh` | l'étape 1, jouée en production ; son retour arrière est gardé |
+| `myia_postgres/scripts/security/rotate-store-admin-password.sh` | la rotation du mot de passe d'administration (`--check` pour la preuve seule) |
+| `myia_postgres/security/pg_hba.conf.pristine` | la référence : copie bit à bit du `pg_hba.conf` de production avant le plafond (sha256 `31f65ccbe621d83a6ac98fad2428bc075a05a566a32bc869da7313b9e34a7349`) |
+
+Sur la production, `<fichier siège>` est un fichier **neuf**, ignoré par git, hors de `myia_postgres/.env`
+(par exemple `D:/postgres/.tmp/seat-<machine>-<workspace>.env`).
+
+**(a) le pilote d'abord :**
+
+```bash
+# 1. le siège pilote, avant le plafond (le groupe, le rôle, les preuves, le fichier de crédentials)
+bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace> --check
+bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace> \
+     --store-in <fichier siège> --allow-production
+# 2. le siège remplace sa chaîne, relance son MCP, confirme ; la lane vérifie ses sessions (geste 5)
+# 3. le plafond, avec le pilote sur la liste et prouvé par son propre mot de passe
+bash myia_postgres/scripts/security/cap-with-seat.sh <fichier siège> seat.<machine>.<workspace> \
+     --apply --container postgres_production --allow-role seat.<machine>.<workspace> \
+     --probe-role seat.<machine>.<workspace> --allow-production
+# 4. chaque siège suivant : un seul geste (rôle, place sur la liste, preuves, fichier)
+bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace> \
+     --list-in-hba --store-in <fichier siège> --allow-production
+```
+
+**(b) le plafond d'abord :**
+
+```bash
+# 1. le plafond, la liste ne contenant que le compte partagé : rien ne change pour les sièges
+bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --check --container postgres_production
+bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --apply --container postgres_production --allow-production
+# 2. chaque siège, le pilote en premier : un seul geste (rôle, place sur la liste, preuves, fichier)
+bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace> \
+     --list-in-hba --store-in <fichier siège> --allow-production
+```
+
+**Le geste 5 — qui se connecte encore avec le compte partagé** (lecture seule) :
+
+```bash
+docker exec postgres_production psql -X -At -h /var/run/postgresql -U store_admin -d unified_store \
+     -c "select usename, coalesce(application_name,'-'), count(*) from pg_stat_activity where backend_type='client backend' and pid<>pg_backend_pid() group by 1,2 order by 1,2"
+```
+
+**Le geste 8** — seulement quand la ligne `unified_store` n'apparaît plus, les neuf sièges étant vérifiés
+sous leur rôle :
+
+```bash
+bash myia_postgres/scripts/security/cap-with-seat.sh <fichier d'un siège> seat.<machine>.<workspace> \
+     --apply --container postgres_production --drop-role unified_store \
+     --probe-role seat.<machine>.<workspace> --allow-production
+```
+
+**Un siège s'en va, ou a perdu son mot de passe** (il est alors recréé juste après) :
+
+```bash
+bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace> --remove --allow-production
+```
+
+**La preuve, en lecture seule, à tout moment :**
+
+```bash
+bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --check --container postgres_production
+bash myia_postgres/scripts/security/rotate-store-admin-password.sh --check
+```
+
 ### Décision déjà rendue, à ne plus redemander
 
 Pas de liste fixe d'adresses autorisées : le user travaille en itinérance (Q-pg-2).
 
-### Les commandes, mot pour mot
+## Ce qui n'est pas réglé
 
-Les quatre fichiers de cette étape sont dans le dépôt :
-
-| Fichier | Rôle |
-| --- | --- |
-| `myia_postgres/scripts/security/apply-5072-step2-hba.sh` | le plafond `pg_hba` : `--check` (lecture seule), `--apply`, `--rollback` |
-| `myia_postgres/scripts/security/create-seat-role.sh` | le rôle nominatif d'un siège : `--seat <machine>.<workspace>` |
-| `myia_postgres/scripts/security/rotate-store-admin-password.sh` | la rotation du mot de passe d'administration (`--check` pour la preuve seule) |
-| `myia_postgres/security/pg_hba.conf.pristine` | la référence : copie bit à bit du `pg_hba.conf` de production avant le plafond (sha256 `31f65ccbe621d83a6ac98fad2428bc075a05a566a32bc869da7313b9e34a7349`) |
-
-Le cycle complet d'un siège pilote, dans l'ordre, sur la production :
-
-```bash
-# 1. le groupe et les droits (le rôle partagé reste membre : rien ne change pour lui)
-bash myia_postgres/scripts/security/create-seat-role.sh --seat <machine>.<workspace>
-# 2. le rôle passe dans la liste d'accès, avec le plafond
-bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --apply --container postgres_production \
-     --allow-role seat.<machine>.<workspace> --allow-production
-# 3. la preuve, en lecture seule
-bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --check --container postgres_production
-```
-
-**Trois verrous, mesurés** : `--env-file` sans `--container` est refusé (une répétition ne doit pas
-viser la production par accident) ; `--apply` sur `postgres_production` sans `--allow-production`
-est refusé ; le fichier écrit est comparé **octet pour octet** à celui qui était préparé, et une
-divergence restaure la sauvegarde et recharge la configuration.
-
-**Deux garde-fous anti-vacuit** (mesurés le 11/12) : une preuve par mot de passe n'est retenue que si
-un mot de passe **volontairement faux** est d'abord refusé sur le même chemin — sinon ce chemin est
-en `trust` et ne prouve rien ; et les droits du groupe sont **réaffirmés** à chaque exécution, un
-groupe créé avant l'existence d'une table n'en portait pas.
+- **Le chemin du fichier de crédentials jusqu'au siège** : la règle est posée (aucun secret dans un canal lu
+  par un agent), le chemin exact sur le disque partagé RooSync reste à convenir avec
+  `myia-ai-01:roo-extensions`, propriétaire de RooSync. **Supposé, non vérifié.**
+- **Le journal des connexions** (`logging_collector`, `log_connections`) demande un redémarrage propre du
+  conteneur (environ 2 minutes, mesure du 2026-12-11) : à faire dans une fenêtre annoncée, une fois les sièges
+  nommés. Sans lui, une connexion réussie ne laisse pas de trace dans le journal.
+- **`STORE_ADMIN_PASSWORD` vit dans `myia_postgres/.env`**, que `docker compose` lit : la valeur entre dans
+  l'environnement du conteneur à sa prochaine recréation. Signalé le 11/12, **non changé** (ce serait un
+  geste sur le fichier de composition).
+- **Après le geste 8, le script du plafond ne prouve un siège que s'il a son mot de passe.** Sans fichier de
+  siège, les lignes `PROOF | NOT TAKEN` le disent ; le script du plafond se compare alors sur le compte
+  partagé, qui est refusé par la liste. Un fichier de siège perdu n'est pas recherché : le siège est retiré
+  puis recréé.
+- **(b) au sens du réseau** — le port n'est plus publié vers Internet, les sièges passent par le réseau
+  privé — n'est pas appliqué et ne dépend pas de cette lane seule.
