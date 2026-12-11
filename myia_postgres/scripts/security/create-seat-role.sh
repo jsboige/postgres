@@ -4,6 +4,13 @@
 #   bash myia_postgres/scripts/security/create-seat-role.sh --seat <machine>.<workspace> \
 #        [--container NAME] [--db NAME] [--env-file PATH] [--print-password]
 #
+#   bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<workspace path> ...
+#
+# --seat-path takes the workspace the way the seats know it ("d:/roo-extensions") and turns it
+# into a valid role name ("myia-ai-01.d-roo-extensions"): the letters, the digits, the dot, the
+# dash and the underscore are kept, every other character becomes a dash, and the result is
+# lowercased. The transformation is printed, so the seat can read back the name it must use.
+#
 # What it does, in order:
 #   1. creates the group role store_fleet (NOLOGIN) if it is absent, and moves the DML rights
 #      of the store onto it; the seats' shared role becomes a member, so nothing changes for them;
@@ -28,6 +35,7 @@ export MSYS_NO_PATHCONV=1      # Git Bash would rewrite container paths into Win
 HERE="$(dirname "$0")"
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$HERE")")")"   # no cd: the shell discipline forbids it in a compound command
 SEAT=""
+SEAT_PATH=""
 CONTAINER="postgres_production"
 DB="unified_store"
 ENV_FILE="$REPO_ROOT/myia_postgres/.env"
@@ -35,15 +43,28 @@ PRINT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --seat)           SEAT="${2:-}"; shift;;
+    --seat-path)      SEAT_PATH="${2:-}"; shift;;
     --container)      CONTAINER="${2:-}"; shift;;
     --db)             DB="${2:-}"; shift;;
     --env-file)       ENV_FILE="${2:-}"; shift;;
     --print-password) PRINT=1;;
-    *) echo "usage: $0 --seat <machine>.<workspace> [--container NAME] [--db NAME] [--env-file PATH] [--print-password]"; exit 2;;
+    *) echo "usage: $0 --seat <machine>.<workspace> | --seat-path <machine>:<workspace path> [--container NAME] [--db NAME] [--env-file PATH] [--print-password]"; exit 2;;
   esac
   shift
 done
-[ -n "$SEAT" ] || { echo "REFUSED | --seat is mandatory (machine.workspace)"; exit 2; }
+if [ -n "$SEAT_PATH" ]; then
+  [ -z "$SEAT" ] || { echo "REFUSED | --seat and --seat-path are exclusive"; exit 2; }
+  machine="${SEAT_PATH%%:*}"
+  path="${SEAT_PATH#*:}"
+  [ -n "$machine" ] && [ -n "$path" ] && [ "$machine" != "$SEAT_PATH" ] \
+    || { echo "REFUSED | --seat-path wants <machine>:<workspace path> (the colon is the separator)"; exit 2; }
+  # Every character that is not a letter, a digit, the dot, the dash or the underscore becomes
+  # a dash; then the runs of dashes are collapsed and the ends trimmed.
+  slug="$(printf '%s' "$path" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9._-]/-/g' -e 's/--*/-/g' -e 's/^-//' -e 's/-$//')"
+  SEAT="$machine.$slug"
+  echo "NAME | seat path $SEAT_PATH becomes the role seat.$SEAT"
+fi
+[ -n "$SEAT" ] || { echo "REFUSED | --seat (or --seat-path) is mandatory"; exit 2; }
 case "$SEAT" in
   *[!a-zA-Z0-9._-]*) echo "REFUSED | the seat name may only hold letters, digits, dot, dash and underscore"; exit 2;;
 esac
