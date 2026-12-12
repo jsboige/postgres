@@ -17,6 +17,10 @@ Contexte : le store est l'index unifié des conversations de TOUTE la flotte (9 
 
 Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy) | 0.0.0.0:5433->5432` · comptes non nuls · `activity_staleness_min` faible (la ligne de conversation) **et, en §2b, `last_msg_age_min` faible pour chaque siège — ce sont les messages stockés, la vraie mesure de vie du store** · `ingest_staleness_h` (créations seulement, peut rester à 1–2 h sur un store parfaitement vivant) · `ssl=on` · dump du jour présent sur les DEUX jambes · schtask Last Result = 0 · endpoints OPEN.
 
+## 1b. Après un redémarrage ou une extinction de l'hôte — lire la fenêtre de coupure dans le journal serveur
+
+`docker ps` ne dit rien d'une coupure passée. Recette (validée 12/12) : `docker logs -t postgres_production > .tmp\pg-prod-log-<date>.txt 2>&1` (~7 Mo pour 9 jours), puis chercher `starting PostgreSQL|was interrupted|not properly shut down|was shut down|ready to accept`. Début de coupure = « last known up at » (arrêt brutal : dernier point de contrôle écrit) ou « was shut down at » (arrêt propre) ; fin = « database system is ready to accept connections ». Couverture : les deux horodatages (Docker en tête de ligne, serveur en début de ligne) doivent concorder et encadrer la fenêtre. Entre deux coupures, des points de contrôle toutes les 5 min et un plus grand silence de ~250 s prouvent que le serveur a tourné — ce qui tranche « la VM était-elle arrêtée ? » pour tout conteneur du même moteur. Bornes d'une fenêtre : comparer en chaînes les 19 premiers caractères de l'horodatage, jamais une expression régulière sur les minutes (12/12 : un tel filtre a exclu 07:20–07:39 et produit un faux silence de 23 min).
+
 ## 2. Jugement (seuils)
 
 | Sonde | OK | WARN | ERROR |
@@ -41,13 +45,13 @@ Sorties attendues : `postgres_production | postgres:18-trixie | Up ... (healthy)
 
 **Un conteneur vivant n'est pas un port vivant.** Un `wsl --shutdown` sur l'hôte (MAJ NVIDIA, compaction VHDX, reboot) fait tomber les règles NAT Docker — rapporté par Maintenance#434, et cohérent avec mes mesures du 28/11 : le conteneur reste « Up (healthy) », PostgreSQL est prêt, et les clients sont en `pg-unavailable` (02:03:45Z → 02:17:40Z, ~14 min sur toute la flotte). Le TCP-connect seul ne le voit pas : juger sur §6.
 
-**Une ligne de conversation active n'est pas un message stocké.** Mesuré le 10/12/2026 : `activity_staleness_min=0` alors que 22 conversations vivantes sur 8 sièges ne recevaient plus aucun message (jusqu'à 90 h). Cause client (code de `roo-state-manager`, pas le serveur) : une session rouverte dans un nouveau processus après une compaction démarre une nouvelle chaîne de messages ; l'indexeur ne mappe que cette chaîne, et l'écrivain n'envoie que les `seq` supérieurs au plus grand `seq` stocké (`selectNewMessageRows`) ⇒ tout est écarté, sans erreur, tant que la nouvelle chaîne n'a pas dépassé l'ancienne. Signature : `msg_count` déclaré < lignes stockées. Deuxième cause, plus rare : un caractère NUL dans le JSON d'un appel d'outil fait refuser le lot par le serveur (`unsupported Unicode escape sequence` au journal). Dans les deux cas : **aucun geste serveur** — relever (siège, workspace, heures) et router vers `myia-ai-01:roo-extensions` (propriétaire du code) et le siège ; les transcriptions sources sont intactes.
+**Une ligne de conversation active n'est pas un message stocké.** Mesuré le 10/12/2026 : `activity_staleness_min=0` alors que 22 conversations vivantes sur 8 sièges ne recevaient plus aucun message (jusqu'à 90 h). Cause client (code de `roo-state-manager`, pas le serveur) : une session rouverte dans un nouveau processus après une compaction démarre une nouvelle chaîne de messages ; l'indexeur ne mappe que cette chaîne, et l'écrivain n'envoie que les `seq` supérieurs au plus grand `seq` stocké (`selectNewMessageRows`) ⇒ tout est écarté, sans erreur, tant que la nouvelle chaîne n'a pas dépassé l'ancienne. Signature de blocage : `stalled` (§2b). `msg_count` déclaré < lignes stockées **ne suffit pas** (mesuré 12/12 : 1 753 conversations en écart, 2 bloquées seulement ; l'excédent est fait de messages distincts — index `UNIQUE (task_id, seq)`, lignes = `seq` distincts = contenus distincts sur les six plus lourdes — **rien à purger**). Deuxième cause, plus rare : un caractère NUL dans le JSON d'un appel d'outil fait refuser le lot par le serveur (`unsupported Unicode escape sequence` au journal). Dans les deux cas : **aucun geste serveur** — relever (siège, workspace, heures) et router vers `myia-ai-01:roo-extensions` (propriétaire du code) et le siège ; les transcriptions sources sont intactes.
 
 `conversations` < poison floor → **[ASK] immédiat**, ne JAMAIS restaurer/dropper sans GO user explicite (chaîne complète : heure, count, dernier dump sain des deux jambes). Le poison-guard du backup (MinRows 15000) refuse déjà de sauvegarder une base écrasée.
 
 ## 3. Backup — check et self-heal
 
-Le schtask `Postgres-Dump-Daily` (02:33/03:33 selon heure d'été, `StartWhenAvailable` → rattrape au réveil) lance `backup-pgdump.ps1` vers GDrive (`G:\Mon Drive\Backups-Cloud`) **et** USB (`F:\Backups\postgres-backups`). Retry borné 3×120 s par jambe ; une jambe en échec = exit 3 sans tuer l'autre (incident fondateur 30/10/2026 : copie GDrive morte → journée perdue, jambe unique).
+Le schtask `Postgres-Dump-Daily` (02:33/03:33 selon heure d'été, `StartWhenAvailable` → rattrape au réveil) lance `backup-pgdump.ps1` vers GDrive (`G:\Mon Drive\Backups-Cloud`) **et** USB (`F:\Backups\postgres-backups`). Retry borné 3×120 s par jambe ; une jambe en échec = exit 3 sans tuer l'autre (incident fondateur 30/10/2026 : copie GDrive morte → journée perdue, jambe unique). Les dumps sont rangés par jour : `<racine>\myia-ai-01\unified_store\<AAAA-MM-JJ>\unified_store-<AAAAMMJJ>.dump` — le premier niveau ne contient que des dossiers : lister récursivement avant de conclure « jambe vide ».
 
 **Self-heal autorisé** (dump du jour absent après ~04:00, ou log tronqué) — le script est idempotent :
 
@@ -69,7 +73,7 @@ Précédents : 12/06/2026 (SYSTEM ne voit pas G:, corrigé en principal interact
 
 ## 5. Inbox & dashboards
 
-Inbox (`roosync_messages`) : vérifier les HIGH pour pertinence lane AVANT `bulk_mark_read` (mentions flotte ≠ lane). DM adressé à la lane → répondre (ACK). Le dashboard workspace (`workspace-postgres`) est le canal primaire : tout y passe ([INFO]/[WARN]/[ERROR]/[ASK]/[DONE]).
+Inbox (`roosync_messages`) : vérifier les HIGH pour pertinence lane AVANT de marquer lu (mentions flotte ≠ lane). **Marquer par identifiant**, jamais `bulk_mark_read` sur « tous les non-lus » : il traite aussi les messages arrivés depuis la liste (12/12 : deux messages arrivés entre-temps ont été marqués lus sans être lus). DM adressé à la lane → répondre (ACK). Le dashboard workspace (`workspace-postgres`) est le canal primaire : tout y passe ([INFO]/[WARN]/[ERROR]/[ASK]/[DONE]).
 
 ## 6. Clôture
 
