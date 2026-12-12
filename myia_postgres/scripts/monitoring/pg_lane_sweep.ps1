@@ -16,10 +16,19 @@
     Read-only; never echoes the DB password (docker exec uses trust inside the
     container). Probes modeled on qdrant_lane_sweep.ps1 (proven since 2026-08-17).
 #>
+# The parameters exist for a rehearsal against a throwaway container (2026-12-12, third review
+# of #5072): the sweep had no way to be rehearsed, and the gesture that leaves the shared role off
+# the access list changes what section 6 reads. Production needs none of them.
+param(
+    [string]$Container     = 'postgres_production',
+    [int]   $PublishedPort = 5433,
+    [string]$PublicHost    = 'pg.myia.io',
+    [int]   $PublicPort    = 5432
+)
 $ErrorActionPreference = 'SilentlyContinue'
 
 Write-Output '=== 1. CONTAINER ==='
-docker ps -a --filter 'name=postgres_production' --format '{{.Names}} | {{.Image}} | {{.Status}} | {{.Ports}}'
+docker ps -a --filter "name=$Container" --format '{{.Names}} | {{.Image}} | {{.Status}} | {{.Ports}}'
 
 Write-Output '=== 2. DB VITALS ==='
 $sql = @"
@@ -33,16 +42,16 @@ UNION ALL SELECT 'db_size='||pg_size_pretty(pg_database_size('unified_store'))
 UNION ALL SELECT 'ssl='||current_setting('ssl')
 UNION ALL SELECT 'active_connections='||count(*) FROM pg_stat_activity WHERE datname='unified_store'
 "@
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c $sql 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c $sql 2>&1
 
 Write-Output '--- rows by machine (top)'
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT machine_id||'='||count(*) FROM conversations GROUP BY machine_id ORDER BY count(*) DESC;" 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c "SELECT machine_id||'='||count(*) FROM conversations GROUP BY machine_id ORDER BY count(*) DESC;" 2>&1
 
 # 2026-12-11, roo-extensions#5072 option (c) step 1: the account the 9 seats use is no longer a
 # superuser (store_admin is). `true` on the fleet line = a regression or an undone rollback.
 Write-Output '=== 2c. ROLES (#5072 : le compte de la flotte ne doit pas etre superutilisateur) ==='
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT rolname||' | super='||rolsuper||' createdb='||rolcreatedb||' createrole='||rolcreaterole||' login='||rolcanlogin FROM pg_roles WHERE rolname NOT LIKE 'pg\_%' ORDER BY oid;" 2>&1
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c "SELECT 'fleet_role_super='||rolsuper FROM pg_roles WHERE rolname='unified_store' UNION ALL SELECT 'admin_role_super='||coalesce((SELECT rolsuper FROM pg_roles WHERE rolname='store_admin')::text,'absent') UNION ALL SELECT 'public_tables='||count(*)||' owned_by_fleet='||count(*) FILTER (WHERE c.relowner=(SELECT oid FROM pg_roles WHERE rolname='unified_store')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r';" 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c "SELECT rolname||' | super='||rolsuper||' createdb='||rolcreatedb||' createrole='||rolcreaterole||' login='||rolcanlogin FROM pg_roles WHERE rolname NOT LIKE 'pg\_%' ORDER BY oid;" 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c "SELECT 'fleet_role_super='||rolsuper FROM pg_roles WHERE rolname='unified_store' UNION ALL SELECT 'admin_role_super='||coalesce((SELECT rolsuper FROM pg_roles WHERE rolname='store_admin')::text,'absent') UNION ALL SELECT 'public_tables='||count(*)||' owned_by_fleet='||count(*) FILTER (WHERE c.relowner=(SELECT oid FROM pg_roles WHERE rolname='unified_store')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r';" 2>&1
 
 # activity_staleness_min reads conversations.last_ts, and that row is upserted on
 # every refresh even when NO message row lands (2026-12-10: the coordinator's own
@@ -70,7 +79,7 @@ SELECT machine_id||' | NO_TOUCH_2H last_row_age_min='||round(extract(epoch from 
 FROM conversations GROUP BY machine_id HAVING max(last_ts) <= now() - interval '2 hours'
 ORDER BY 1
 "@
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c $sqlFresh 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c $sqlFresh 2>&1
 $sqlStall = @"
 SELECT 'fleet_stalled_convs='||count(*)||' | stored_rows_ahead_of_declared='||coalesce(sum(n - mc),0)
 FROM (SELECT c.last_ts, c.msg_count AS mc, (SELECT count(*) FROM messages m WHERE m.task_id = c.task_id) AS n,
@@ -78,7 +87,7 @@ FROM (SELECT c.last_ts, c.msg_count AS mc, (SELECT count(*) FROM messages m WHER
         FROM conversations c WHERE c.last_ts > now() - interval '2 hours') x
 WHERE mx IS NULL OR mx < last_ts - interval '30 minutes'
 "@
-docker exec postgres_production psql -U unified_store -d unified_store -t -A -c $sqlStall 2>&1
+docker exec $Container psql -U unified_store -d unified_store -t -A -c $sqlStall 2>&1
 
 Write-Output '=== 3. BACKUP DU JOUR (GDrive offsite + USB F: local) ==='
 $stamp = Get-Date -Format 'yyyyMMdd'
@@ -107,7 +116,7 @@ Get-Volume | Where-Object { $_.DriveLetter -in 'C','D','F' } |
     ForEach-Object { "$($_.DriveLetter): free=$([math]::Round($_.SizeRemaining/1GB))GB / $([math]::Round($_.Size/1GB))GB" }
 
 Write-Output '=== 5. ENDPOINT TCP ==='
-foreach ($t in @(@{h='localhost';p=5433}, @{h='pg.myia.io';p=5432})) {
+foreach ($t in @(@{h='localhost';p=$PublishedPort}, @{h=$PublicHost;p=$PublicPort})) {
     $c = [System.Net.Sockets.TcpClient]::new()
     try {
         $task = $c.ConnectAsync($t.h, $t.p)
@@ -120,16 +129,9 @@ foreach ($t in @(@{h='localhost';p=5433}, @{h='pg.myia.io';p=5432})) {
 # A live container is not a live port: a WSL VM stop on the host drops the Docker
 # NAT publish rules, and a container that is "Up (healthy)" then has a dead port
 # (2026-11-28, 02:03:45Z -> 02:17:40Z: PostgreSQL ready, clients in pg-unavailable).
-# A TCP connect does not see that; a real PostgreSQL handshake does. Both probes run
-# from inside the container (password read from the container env, never printed):
-#   host-published  -> host.docker.internal:5433, i.e. the Docker publish rule itself
-#   public          -> pg.myia.io:5432, the Freebox NAT to ai-01:5433 (hairpin)
-Write-Output '=== 6. ENDPOINT PROTOCOLE (handshake PostgreSQL reelle) ==='
-foreach ($t in @(@{ name = 'host-published'; host = 'host.docker.internal'; port = 5433 },
-                 @{ name = 'public'         ; host = 'pg.myia.io'        ; port = 5432 })) {
-    $sh = 'export PGPASSWORD=$POSTGRES_PASSWORD PGCONNECT_TIMEOUT=8; psql -h __HOST__ -p __PORT__ -U unified_store -d unified_store -tAc ''select 1'' 2>&1'
-    $sh = $sh.Replace('__HOST__', $t.host).Replace('__PORT__', "$($t.port)")
-    $r  = (docker exec postgres_production sh -c $sh | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $r -match '^1') { Write-Output "$($t.name) ($($t.host):$($t.port)) -> PG OK" }
-    else { Write-Output "$($t.name) ($($t.host):$($t.port)) -> PG FAIL exit=$LASTEXITCODE out=$($r -replace '\s+',' ')" }
-}
+# A TCP connect does not see that; a real PostgreSQL handshake does.
+# The handshakes live in their own script (2026-12-12, third review of #5072): once the
+# shared role has left the access list of the #5072 (b) cap, the server refuses it before
+# the password - an answer of the server, not a dead port. Read here as "PG FAIL", the
+# skill would have prescribed a production restart at every cycle.
+& (Join-Path $PSScriptRoot 'pg_handshake_probe.ps1') -Container $Container -PublishedPort $PublishedPort -PublicHost $PublicHost -PublicPort $PublicPort

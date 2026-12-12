@@ -104,7 +104,29 @@ roles_line() {
 # probe also works on a rehearsal container without TLS; the line reports whether TLS was used.
 tcp() { PGPASSWORD="$FLEET_PW" psql -X -q -At "host=$IP port=5432 dbname=$DB user=$FLEET_ROLE sslmode=prefer connect_timeout=8" -c "$1" 2>&1; }
 tcp_admin() { PGPASSWORD="${ADMIN_PW:-}" psql -X -q -At "host=$IP port=5432 dbname=$DB user=$ADMIN_ROLE sslmode=prefer connect_timeout=8" -c "$1" 2>&1; }
+# The same, against a named address and with a named password: the probe has to be able to try a
+# path and a DELIBERATELY WRONG password (P20, third independent review, 2026-12-12).
+tcp_admin_at() { PGPASSWORD="$1" psql -X -q -At "host=$2 port=5432 dbname=$DB user=$ADMIN_ROLE sslmode=prefer connect_timeout=8" -c "$3" 2>&1; }
 WHO="select 'user='||current_user||case when (select rolsuper from pg_roles where rolname=current_user) then ' SUPERUSER' else ' not-superuser' end||case when (select ssl from pg_stat_ssl where pid=pg_backend_pid()) then ' tls' else ' plain' end"
+WHO_ADMIN="select 'user='||current_user||case when (select rolsuper from pg_roles where rolname=current_user) then ' SUPERUSER' else ' not-superuser' end"
+# Is the #5072 (b) cap in force on this instance, and does it still name the shared role?
+# The cap rule is "host unified_store <list> all scram-sha-256" (first match wins).
+HBA_FILE="${PGDATA:-/var/lib/postgresql/data}/pg_hba.conf"
+cap_list() { grep -E '^host[[:space:]]+unified_store[[:space:]]+[^[:space:]]+[[:space:]]+all[[:space:]]+scram-sha-256' "$HBA_FILE" 2>/dev/null | head -n 1 | awk '{print $3}'; }
+on_access_list() { case ",${1:-}," in *",$2,"*) return 0;; esac; return 1; }
+# The shared role leaves the access list in the last gesture of step 2. The probe then cannot
+# reach it over TCP any more - and it must not report that as a fault: the rights of the shared
+# role are still measured, over the local socket (which trusts).
+FLEET_OFF_LIST=0
+if [ -f "$HBA_FILE" ] && grep -q '#5072 (b) phase 1' "$HBA_FILE" 2>/dev/null; then
+  cl="$(cap_list)"
+  on_access_list "$cl" "$FLEET_ROLE" || FLEET_OFF_LIST=1
+fi
+# The path the probe measures the fleet role through.
+probe_q() {
+  if [ "$FLEET_OFF_LIST" = "1" ]; then q "$FLEET_ROLE" -c "$1"; else tcp "$1"; fi
+}
+PROBE_PATH_NAME="TCP"; [ "$FLEET_OFF_LIST" = "1" ] && PROBE_PATH_NAME="the local socket (the shared role is off the access list)"
 
 status() {
   say "state=$(state) boot=$BOOT"
@@ -307,20 +329,33 @@ SQL
 do_probe() {
   local out
   [ "$(state)" = "applied" ] || { say "STOP | probe requires the applied state"; exit 3; }
-  out="$(tcp "$WHO")"
+  if [ "$FLEET_OFF_LIST" = "1" ]; then
+    say "NOTE | the shared role is OFF the access list of the #5072 (b) cap: it is refused over TCP by design, and the rights below are measured over the local socket"
+  fi
+  out="$(probe_q "$WHO")"
   case "$out" in
-    *"user=$FLEET_ROLE not-superuser"*) ok "P1 fleet role over TCP" "$out";;
-    *) bad "P1 fleet role over TCP" "$out";;
+    *"user=$FLEET_ROLE not-superuser"*) ok "P1 fleet role over ${PROBE_PATH_NAME}" "$out";;
+    *) bad "P1 fleet role over ${PROBE_PATH_NAME}" "$out";;
   esac
-  out="$(tcp "select count(*) from conversations")"
+  out="$(probe_q "select count(*) from conversations")"
   case "$out" in (''|*ERROR*|*FATAL*) bad "P2 read conversations" "${out:0:120}";; (*) ok "P2 read conversations" "count=$out";; esac
-  out="$(tcp "begin; insert into conversations(task_id,machine_id,harness,title,first_ts,last_ts,msg_count) values ('probe-5072','probe','probe','probe',now(),now(),1); rollback; select 'dml-ok'")"
-  case "$out" in (*dml-ok*) ok "P3 insert (rolled back)" "write path works";; (*) bad "P3 insert (rolled back)" "${out:0:120}";; esac
-  out="$(tcp "select 'sequences='||count(*)||' all_usage='||bool_and(has_sequence_privilege(current_user, c.oid, 'USAGE')) from pg_class c where c.relkind='S' and c.relnamespace='public'::regnamespace")"
+  # The columns the insert names must exist: the shape of the store's table is part of what this
+  # probe measures. A shape that differs is said as it is (which columns are missing), not as a
+  # fault of the write path.
+  p3_cols="$(probe_q "select coalesce(string_agg(attname,',' order by attnum),'-') from pg_attribute where attrelid='conversations'::regclass and attnum>0 and not attisdropped and attname in ('task_id','machine_id','harness','title','first_ts','last_ts','msg_count')")"
+  case "$p3_cols" in
+    (task_id,machine_id,harness,title,first_ts,last_ts,msg_count) ;;
+    (*) bad "P3 insert (rolled back)" "the table conversations does not have the expected shape (found: $p3_cols)";;
+  esac
+  if [ "$p3_cols" = "task_id,machine_id,harness,title,first_ts,last_ts,msg_count" ]; then
+    out="$(probe_q "begin; insert into conversations(task_id,machine_id,harness,title,first_ts,last_ts,msg_count) values ('probe-5072','probe','probe','probe',now(),now(),1); rollback; select 'dml-ok'")"
+    case "$out" in (*dml-ok*) ok "P3 insert (rolled back)" "write path works";; (*) bad "P3 insert (rolled back)" "${out:0:120}";; esac
+  fi
+  out="$(probe_q "select 'sequences='||count(*)||' all_usage='||bool_and(has_sequence_privilege(current_user, c.oid, 'USAGE')) from pg_class c where c.relkind='S' and c.relnamespace='public'::regnamespace")"
   case "$out" in (*all_usage=true*) ok "P4 sequence USAGE" "$out (read-only check, no value consumed)";; (*) bad "P4 sequence USAGE" "${out:0:120}";; esac
   # Taken WITHOUT waiting (review, finding 7): the blocking form had no timeout, so a colliding
   # key held by a client session would hang the probe, and whatever cron runs it.
-  out="$(tcp "select pg_try_advisory_xact_lock(hashtext('probe-5072'))::text")"   # true | false
+  out="$(probe_q "select pg_try_advisory_xact_lock(hashtext('probe-5072'))::text")"   # true | false
   case "$out" in
     (true) ok "P4b advisory lock" "the one non-DML statement of the client (pinned dashboard) works - taken without waiting";;
     (*ERROR*|*FATAL*) bad "P4b advisory lock" "${out:0:120}";;
@@ -329,30 +364,68 @@ do_probe() {
 
   # Privilege introspection instead of attempted escalations (independent review 2026-12-11:
   # the probe must not run destructive statements, and a refused statement is not the measure).
-  out="$(tcp "select 'attrs='||rolsuper||rolcreatedb||rolcreaterole||rolreplication||rolbypassrls from pg_roles where rolname=current_user")"
+  out="$(probe_q "select 'attrs='||rolsuper||rolcreatedb||rolcreaterole||rolreplication||rolbypassrls from pg_roles where rolname=current_user")"
   case "$out" in ("attrs=falsefalsefalsefalsefalse") ok "P5 no role attribute" "super / createdb / createrole / replication / bypassrls all false";; (*) bad "P5 no role attribute" "${out:0:120}";; esac
-  out="$(tcp "select 'memberships='||count(*) from pg_auth_members m where m.member=(select oid from pg_roles where rolname=current_user)")"
-  case "$out" in ("memberships=0") ok "P6 no role membership" "no role granted to the fleet account";; (*) bad "P6 no role membership" "${out:0:120}";; esac
-  out="$(tcp "select 'serverroles='||count(*) from pg_auth_members m join pg_roles r on r.oid=m.roleid where m.member=(select oid from pg_roles where rolname=current_user) and r.rolname in ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_signal_backend')")"
+  # P6 (third independent review, 2026-12-12, finding 5): under step 2 the shared role becomes a
+  # member of the group role store_fleet - that is the expected shape, not a leak. Anything else
+  # (another membership, or more than one) is measured as FAIL. Measured on the rehearsal
+  # container: the fleet role sees its own memberships this way (memberships=1 names=store_fleet).
+  out="$(probe_q "select 'memberships='||count(*)||' names='||coalesce(string_agg(distinct g.rolname,','),'-') from pg_auth_members m join pg_roles g on g.oid=m.roleid where m.member=(select oid from pg_roles where rolname=current_user)")"
+  case "$out" in
+    ("memberships=0 names=-"|"memberships=1 names=store_fleet") ok "P6 membership" "$out (a group of the seats under step 2 is the only membership allowed)";;
+    (*) bad "P6 membership" "${out:0:120}";;
+  esac
+  out="$(probe_q "select 'serverroles='||count(*) from pg_auth_members m join pg_roles r on r.oid=m.roleid where m.member=(select oid from pg_roles where rolname=current_user) and r.rolname in ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_signal_backend')")"
   case "$out" in ("serverroles=0") ok "P7 no server-file or signal role" "pg_read_server_files / pg_write_server_files / pg_execute_server_program / pg_signal_backend: none";; (*) bad "P7 no server-file or signal role" "${out:0:120}";; esac
-  out="$(tcp "select 'alter_system='||has_parameter_privilege(current_user,'ssl','ALTER SYSTEM')")"
+  out="$(probe_q "select 'alter_system='||has_parameter_privilege(current_user,'ssl','ALTER SYSTEM')")"
   case "$out" in ("alter_system=false") ok "P8 no ALTER SYSTEM" "has_parameter_privilege(ssl, ALTER SYSTEM)=false";; (*) bad "P8 no ALTER SYSTEM" "${out:0:120}";; esac
-  out="$(tcp "select 'authid='||has_table_privilege('pg_catalog.pg_authid','SELECT')||' dml='||has_table_privilege('public.conversations','SELECT,INSERT,UPDATE,DELETE')||' truncate='||has_table_privilege('public.messages','TRUNCATE')")"
-  case "$out" in ("authid=false dml=true truncate=false") ok "P9 table rights" "pg_authid unreadable, DML on the store, no TRUNCATE";; (*) bad "P9 table rights" "${out:0:120}";; esac
-  out="$(tcp "select 'schema_create='||has_schema_privilege('public','CREATE')||' db_create='||has_database_privilege(current_database(),'CREATE')||' owned='||(select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relowner=(select oid from pg_roles where rolname=current_user))")"
+  # P9 (third independent review, 2026-12-12, finding 6): each of the four DML rights is tested
+  # APART, on EVERY ordinary table of schema public. has_table_privilege with a comma-separated
+  # list is true when ANY of the rights is held - measured on the rehearsal container on
+  # 2026-12-12: a role holding SELECT alone passed 'SELECT,INSERT,UPDATE,DELETE'.
+  out="$(probe_q "select 'tables='||count(*)||' dml_ok='||bool_and(has_table_privilege(current_user, c.oid, 'SELECT') and has_table_privilege(current_user, c.oid, 'INSERT') and has_table_privilege(current_user, c.oid, 'UPDATE') and has_table_privilege(current_user, c.oid, 'DELETE')) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind='r'")"
+  dml_line="$(probe_q "select 'authid='||has_table_privilege('pg_catalog.pg_authid','SELECT')||' truncate='||has_table_privilege('public.messages','TRUNCATE')")"
+  case "$out" in
+    (tables=0\ dml_ok=*) say "WARN | P9 table rights | no ordinary table in schema public: the DML check is vacuous here";;
+    (*dml_ok=true*) case "$dml_line" in ("authid=false truncate=false") ok "P9 table rights" "$out (pg_authid unreadable, no TRUNCATE)";; (*) bad "P9 table rights" "$dml_line";; esac;;
+    (*) bad "P9 table rights" "${out:0:120}";;
+  esac
+  out="$(probe_q "select 'schema_create='||has_schema_privilege('public','CREATE')||' db_create='||has_database_privilege(current_database(),'CREATE')||' owned='||(select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relowner=(select oid from pg_roles where rolname=current_user))")"
   case "$out" in ("schema_create=false db_create=false owned=0") ok "P10 no create, owns nothing" "no CREATE on schema or database, 0 relations owned in public";; (*) bad "P10 no create, owns nothing" "${out:0:120}";; esac
-  out="$(tcp "select 'member_of_admin='||pg_has_role(current_user,'$ADMIN_ROLE','MEMBER')")"
+  out="$(probe_q "select 'member_of_admin='||pg_has_role(current_user,'$ADMIN_ROLE','MEMBER')")"
   case "$out" in ("member_of_admin=false") ok "P11 cannot act as $ADMIN_ROLE" "pg_has_role(MEMBER)=false (SET SESSION AUTHORIZATION needs superuser or membership)";; (*) bad "P11 cannot act as $ADMIN_ROLE" "${out:0:120}";; esac
-  out="$(tcp "select 'admin_super='||rolsuper||' admin_createrole='||rolcreaterole from pg_roles where rolname='$ADMIN_ROLE'")"
+  out="$(probe_q "select 'admin_super='||rolsuper||' admin_createrole='||rolcreaterole from pg_roles where rolname='$ADMIN_ROLE'")"
   case "$out" in ("admin_super=true admin_createrole=true") ok "P12 administration account intact" "$ADMIN_ROLE keeps superuser and createrole";; (*) bad "P12 administration account intact" "${out:0:120}";; esac
   # Exactly ONE superuser (review, finding 5): a temporary superuser left behind by an interrupted
   # apply must be SEEN. The reference state of this store is $ADMIN_ROLE alone.
-  out="$(tcp "select 'superusers='||count(*)||' names='||coalesce(string_agg(rolname,','),'-') from pg_roles where rolsuper and rolname not like 'pg\_%'")"
+  out="$(probe_q "select 'superusers='||count(*)||' names='||coalesce(string_agg(rolname,','),'-') from pg_roles where rolsuper and rolname not like 'pg\_%'")"
   case "$out" in ("superusers=1 names=$ADMIN_ROLE") ok "P13 one superuser" "$ADMIN_ROLE is the only superuser: no temporary superuser was left behind";; (*) bad "P13 one superuser" "${out:0:120}";; esac
 
   if [ -n "${ADMIN_PW:-}" ]; then
-    out="$(tcp_admin "$WHO")"
-    case "$out" in *"user=$ADMIN_ROLE SUPERUSER"*) ok "P20 admin TCP auth with the new password" "$out";; (*) bad "P20 admin TCP auth with the new password" "${out:0:120}";; esac
+    # P20 (third independent review, 2026-12-12, findings 5 and 6): the path is CHOSEN BY
+    # MEASUREMENT. Under the #5072 (b) cap the administration rule is
+    # "host unified_store store_admin 127.0.0.1/32 scram-sha-256": the own address is refused,
+    # the loopback is the one that answers. A path on which ANY password is accepted proves
+    # nothing (the image of a fresh container carries "host all all 127.0.0.1/32 trust"), so a
+    # DELIBERATELY WRONG password must be refused first.
+    p20_path=""; p20_note=""
+    for p20_ip in "$IP" 127.0.0.1; do
+      w="$(tcp_admin_at "definitely-not-the-password-000000000000" "$p20_ip" "$WHO_ADMIN")"
+      case "$w" in
+        *"password authentication failed"*) p20_path="$p20_ip"; p20_note="a wrong password is refused on $p20_ip"; break;;
+        *"no pg_hba.conf entry"*|*"rejects connection"*) p20_note="$p20_ip refuses the role before the password (the access list)";;
+        *) p20_note="$p20_ip answers without a password (trust): it cannot carry a proof";;
+      esac
+    done
+    if [ -z "$p20_path" ]; then
+      bad "P20 admin TCP auth with the new password" "no password-protected TCP path was found for $ADMIN_ROLE ($p20_note): the proof cannot be taken"
+    else
+      out="$(tcp_admin_at "$ADMIN_PW" "$p20_path" "$WHO_ADMIN")"
+      case "$out" in
+        *"user=$ADMIN_ROLE SUPERUSER"*) ok "P20 admin TCP auth with the new password" "$out ($p20_note)";;
+        *) bad "P20 admin TCP auth with the new password" "${out:0:140} ($p20_note)";;
+      esac
+    fi
   else
     say "INFO | P20 skipped (ADMIN_PW not provided)"
   fi

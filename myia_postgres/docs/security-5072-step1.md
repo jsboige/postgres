@@ -96,7 +96,7 @@ est refusé, et un `apply` qui nomme un autre conteneur que `postgres_production
 |---|---|
 | Lecture, requêtes courantes, `pg_dump` quotidien | `unified_store` (inchangé) |
 | Migration (`001_init_unified_store.sql` et suivantes), `createdb`, `dropdb`, `pg_restore`, création de rôle | `store_admin` : `docker exec -it postgres_production psql -U store_admin -d unified_store` (socket local, `trust`) |
-| `store_admin` par TCP | mot de passe `STORE_ADMIN_PASSWORD` de `myia_postgres/.env` |
+| `store_admin` par TCP | mot de passe `STORE_ADMIN_PASSWORD` de `myia_postgres/.env` — **mais seulement avant le plafond** (étape 2) : sous le plafond, la règle d'administration est `host unified_store store_admin 127.0.0.1/32 scram-sha-256`, donc `store_admin` ne se connecte plus que depuis l'intérieur du conteneur, par le socket ou par la boucle locale. La preuve de la rotation (`rotate-store-admin-password.sh --check`) choisit son chemin **par mesure** : un mot de passe volontairement faux doit d'abord être refusé, sinon le chemin ne prouve rien (mesuré le 12/12). |
 
 - **Reconstruction depuis un volume neuf** : l'entrypoint crée `unified_store` superutilisateur avec
   `POSTGRES_PASSWORD`. Dans ce cas, `POSTGRES_PASSWORD` est le mot de passe de la **flotte**. Rejouer l'étape 1
@@ -116,6 +116,22 @@ bash myia_postgres/scripts/security/rotate-store-admin-password.sh --check      
 ```
 
 Le balayage des 12 h porte la même garde (section « 2c. ROLES ») : `fleet_role_super=false` attendu.
+
+**Ce que la sonde mesure, après l'étape 2** (corrigé le 12/12) :
+
+- **P6 (appartenance)** : le compte partagé est **membre du groupe `store_fleet`** dès l'étape 2 — c'est la
+  forme attendue, pas une fuite. La sonde accepte `memberships=0 names=-` (avant l'étape 2) et
+  `memberships=1 names=store_fleet` (après) ; toute autre appartenance est un FAIL.
+- **P9 (droits de table)** : les quatre droits DML sont désormais testés **un par un**, sur **toutes** les
+  tables ordinaires du schéma `public`. `has_table_privilege` avec une liste séparée par des virgules vaut
+  « **l'un** des droits » : un rôle ne détenant que SELECT passait le test des quatre (mesuré le 12/12).
+- **P20 (administration par TCP)** : le chemin est choisi **par mesure** — un mot de passe volontairement
+  faux doit être refusé d'abord. Si aucun chemin protégé par mot de passe n'existe, la preuve n'est pas
+  prise et la ligne le dit (elle n'est jamais lue comme une réussite).
+- **Le chemin de la sonde** : tant que le compte partagé est sur la liste d'accès du plafond, la sonde le
+  mesure en TCP ; **après le geste 8** (le compte partagé hors de la liste), il est refusé par `pg_hba`
+  avant le mot de passe — la sonde bascule alors sur le **socket local**, qui fait confiance, et le dit
+  dans une ligne `NOTE`. Mesuré le 12/12 : **14/14** dans les deux états.
 
 ## Retour arrière
 

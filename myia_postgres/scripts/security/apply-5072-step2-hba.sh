@@ -8,19 +8,35 @@
 #
 #   --check        (default) READ-ONLY: the rules in force, the access list, the list that an
 #                  --apply WOULD write (the same --allow-role / --drop-role are accepted here),
-#                  the backups, and the measured consequences. Writes nothing, touches no secret.
+#                  the backups, and the measured consequences - including what would carry an
+#                  --apply (the BEFORE proofs are taken, they open nothing durable). Writes
+#                  nothing. It reads the administration password for the loopback proof only
+#                  (on production: from myia_postgres/.env, to the production container only,
+#                  on stdin).
 #   --apply        first time: installs the cap with the access list. Afterwards: UPDATES the
 #                  access list (--allow-role adds a role, --drop-role removes one), takes a new
 #                  backup, reloads (no restart), then PROVES the result. If a proof fails, the
 #                  previous file is restored, the server reloaded, and the exit code says so.
-#   --rollback     undoes the LAST --apply: restores the newest backup. Refused when the cap is
-#                  not installed (to install it again: --apply); says NOTHING TO UNDO when the
-#                  file already equals that backup. It never steps back further than one change.
+#                  When the list is already the one asked for, nothing is written and the
+#                  proofs are taken anyway (the state is proven, not asserted).
+#   --rollback     undoes the last change still in force: restores the NEWEST backup that
+#                  differs from the file in force and is a sound file (see "rollbacks" below). A
+#                  backup of the cap is preferred; a backup of the file BEFORE the cap is also
+#                  restorable (it is the file the container had), and the line says which one is
+#                  chosen. Refused when the cap is not installed (to install it again: --apply);
+#                  says NOTHING TO UNDO when no backup qualifies. It never steps back further
+#                  than one change.
 #   --rollback-all removes the cap entirely: restores the OLDEST backup (the file before any
-#                  change of this script).
+#                  change of this script) and says whether it equals the reference
+#                  myia_postgres/security/pg_hba.conf.pristine.
 #   --allow-role / --drop-role   repeatable. A role must EXIST, be a LOGIN and not a superuser
 #                  to enter the list: create it first (create-seat-role.sh --list-in-hba does
 #                  both in one run).
+#   --sessions-remain   the shared role unified_store LEAVES the list while sessions of it are
+#                  still open over TCP. Without this flag such an --apply is REFUSED and the
+#                  sessions are listed: the shared role is what the 9 seats connect with, and
+#                  each of them must have switched to its own role first (the last gesture of
+#                  the plan). With the flag the cut is taken as it is.
 #   --probe-role NAME            a role of the new list whose password is in the environment
 #                  variable PG_PROBE_PASSWORD: it is then proven over TCP like the shared role.
 #                  Without it, a nominative role on the list is not proven by this script.
@@ -78,6 +94,10 @@
 #   container only: on any other container the loopback proof is SKIPPED, unless a rehearsal
 #   names its own env file (--env-file) or its own value (PG_ADMIN_PASSWORD). On production
 #   that proof is never skipped: a missing administration password there is a FAILED proof.
+#   a role that LEAVES the access list while it holds sessions over TCP: the --apply is
+#   REFUSED and the sessions are listed (--sessions-remain takes the cut as it is). The shared
+#   role is what the 9 seats connect with: the last gesture of the plan is refused until each
+#   of them has its own role.
 #
 # No secret is printed, put on a command line, or written inside the container. A password
 # reaches the container on stdin. The negative proofs need no password: pg_hba decides before
@@ -86,8 +106,10 @@
 # exit 0 = check done, or the change is applied and proven, or the rollback is done
 #      1 = --check only: an --apply with this access list would be refused (the lines say why)
 #      2 = usage
-#      3 = refused (precondition or interlock): nothing was written
-#      4 = the change failed and was ROLLED BACK
+#      3 = refused (precondition, interlock, or the guard on a role that leaves the list while
+#          it still holds sessions over TCP): nothing was written
+#      4 = a proof failed: a change written by this run was ROLLED BACK - or nothing was written
+#          by this run and the state found does not prove
 #      5 = the change failed and the rollback ALSO failed: a human is needed
 set -uo pipefail
 export MSYS_NO_PATHCONV=1      # Git Bash would rewrite container paths into Windows paths
@@ -107,8 +129,9 @@ HOST_PORT=5433
 ADD_ROLES=""
 DROP_ROLES=""
 PROBE_ROLE=""
+SESSIONS_REMAIN=0
 ENV_FILE="${PG_ENV_FILE:-$APP_ROOT/.env}"       # PG_ENV_FILE: the same choice, for a calling script
-usage() { echo "usage: $0 [--check|--apply|--rollback|--rollback-all] --container NAME [--host-port N] [--allow-role NAME]... [--drop-role NAME]... [--probe-role NAME] [--env-file PATH] [--allow-production]"; }
+usage() { echo "usage: $0 [--check|--apply|--rollback|--rollback-all] --container NAME [--host-port N] [--allow-role NAME]... [--drop-role NAME]... [--probe-role NAME] [--sessions-remain] [--env-file PATH] [--allow-production]"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --check)            MODE=check;;
@@ -120,6 +143,7 @@ while [ $# -gt 0 ]; do
     --allow-role)       ADD_ROLES="${ADD_ROLES:+$ADD_ROLES,}${2:-}"; shift;;
     --drop-role)        DROP_ROLES="${DROP_ROLES:+$DROP_ROLES,}${2:-}"; shift;;
     --probe-role)       PROBE_ROLE="${2:-}"; shift;;
+    --sessions-remain)  SESSIONS_REMAIN=1;;
     --env-file)         ENV_FILE="${2:-}"; shift;;
     --allow-production) ALLOW_PROD=1;;
     *) usage; exit 2;;
@@ -150,7 +174,7 @@ fi
 
 WORK="$REPO_ROOT/.tmp/hba.$$"
 mkdir -p "$WORK" || { echo "REFUSED | cannot create the working directory $WORK"; exit 3; }
-cleanup() { rm -f "$WORK/current" "$WORK/new" "$WORK/keep"; rmdir "$WORK" 2>/dev/null; }   # named files only
+cleanup() { rm -f "$WORK/current" "$WORK/new" "$WORK/keep" "$WORK/cand"; rmdir "$WORK" 2>/dev/null; }   # named files only
 trap cleanup EXIT
 HP=""
 
@@ -180,10 +204,22 @@ tcp_env() {
     sh "$1" "$2" "$3" "$4" 2>&1 | tr -d '\r' | head -n 2
 }
 # A session over TCP. ROLE DB HOST PORT PASSWORD: the password travels on stdin, never on a line.
+# A delivery that comes back with "no password supplied" is a NO VERDICT, never a refusal and
+# never a success: measured on 2026-12-11 (a container that had just started) some exec
+# sessions delivered no stdin for a VALID password, and the same calls worked on retry - the
+# rotation script already retried there, this script did not (third review, finding 3).
+# Measured on 2026-12-12 on a quiet container: 0 in 300 deliveries - rare, but a retry is free.
 tcp_pw() {
-  printf '%s\n' "$5" | docker exec -i "$CONTAINER" sh -c \
-    'IFS= read -r PGPASSWORD; export PGPASSWORD; PGCONNECT_TIMEOUT=8 psql -X -h "$1" -p "$2" -U "$3" -d "$4" -tAc "select 1" 2>&1' \
-    sh "$3" "$4" "$1" "$2" | tr -d '\r' | head -n 2
+  local out try
+  for try in 1 2 3; do
+    out="$(printf '%s\n' "$5" | docker exec -i "$CONTAINER" sh -c \
+      'IFS= read -r PGPASSWORD; export PGPASSWORD; PGCONNECT_TIMEOUT=8 psql -X -h "$1" -p "$2" -U "$3" -d "$4" -tAc "select 1" 2>&1' \
+      sh "$3" "$4" "$1" "$2" | tr -d '\r' | head -n 2)"
+    case "$out" in
+      ''|*"no password supplied"*) [ "$try" -eq 3 ] && { echo "NO-VERDICT | the password was not delivered on 3 attempts (neither accepted nor refused)"; return 0; }; sleep 1;;
+      *) printf '%s\n' "$out"; return 0;;
+    esac
+  done
 }
 # attempt ROLE DB : the public port, with the password this script KNOWS for that role.
 # Prints the server's answer, or NO-VERDICT when no password is known for the role.
@@ -228,9 +264,13 @@ reload_wait() {   # the proofs measure the LOADED rules: wait until the server h
   return 1
 }
 
-newest_backup() { docker exec "$CONTAINER" sh -c 'ls -1 "$PGDATA"/pg_hba.conf.bak-* 2>/dev/null | sort | tail -n 1' | tr -d '\r'; }
-oldest_backup() { docker exec "$CONTAINER" sh -c 'ls -1 "$PGDATA"/pg_hba.conf.bak-* 2>/dev/null | sort | head -n 1' | tr -d '\r'; }
 sha_file()      { docker exec "$CONTAINER" sha256sum "$1" 2>/dev/null | cut -d' ' -f1 | tr -d '\r'; }
+
+# The sessions a role holds over TCP (the socket sessions of the script itself have no client
+# address and are not counted). A role that leaves the access list while such sessions are open
+# keeps them until they end - and is refused at their next connection: that is the cut.
+role_sessions() { sock_q "select count(*) from pg_stat_activity where usename='$1' and backend_type='client backend' and client_addr is not null and pid<>pg_backend_pid()"; }
+role_sessions_list() { sock_q "select coalesce(string_agg(coalesce(nullif(application_name,''),'-')||' since '||to_char(backend_start,'YYYY-MM-DD HH24:MI')||'UTC '||coalesce(state,'?')||case when (select ssl from pg_stat_ssl s where s.pid=a.pid) then ' tls' else '' end, ' ; ' order by backend_start),'none') from pg_stat_activity a where usename='$1' and backend_type='client backend' and client_addr is not null and pid<>pg_backend_pid()" | cut -c1-400; }
 
 # Copies a file from the host ($1) over the configuration file ($HP), inside the container, by
 # an atomic rename. Nothing goes through docker cp: MSYS rewrites a container path into a
@@ -335,7 +375,56 @@ done
   esac
 }
 
+# ---- what an --apply would find BEFORE writing it (measured, read-only) -------------------------
+# The roles concerned by the change (on the list before, or after) whose password is known here.
+# A role without one is on the list but is not proven here (create-seat-role.sh proves its own,
+# through --probe-role). A role that LEAVES the list with its password given (--probe-role) is
+# compared too: it works now, and must be refused after.
+KNOWN=""
+for r in $(printf '%s' "$CUR_LIST,$NEW_LIST" | tr ',' ' '); do password_known "$r" && KNOWN="$(list_add "$KNOWN" "$r")"; done
+# The roles that LEAVE the list: what still connects with them is cut at its next connection.
+LEAVING=""
+for r in $(printf '%s' "$CUR_LIST" | tr ',' ' '); do in_list "$NEW_LIST" "$r" || LEAVING="$(list_add "$LEAVING" "$r")"; done
+# The sessions of a role over TCP, once the short ones have ended (the proofs of this script
+# open one for a fraction of a second).
+settled_sessions() {
+  local n
+  n="$(role_sessions "$1")"; case "$n" in ''|*[!0-9]*) printf '%s' "$n"; return;; esac
+  [ "$n" = "0" ] && { printf '0'; return; }
+  sleep 2; role_sessions "$1"
+}
+
+# Before the change: a role that works now must work after it. At least one known role that is
+# already on the surface must open the store now, otherwise there is nothing to compare with.
+# The other carrier (see the header): a role whose password is known here is NOT on the list
+# yet, and the list REFUSES it. That refusal comes from pg_hba, so it proves the public port
+# answers. Candidates, in order: the probe role (a seat being created), then the shared role
+# (once it has left the list: that is what carries a role taken off the list).
+before_carrier() {   # sets BEFORE_OK, BEFORE_KIND, CARRIER
+  BEFORE_OK=0; BEFORE_KIND=""; CARRIER=""
+  local r c a b
+  for r in $(printf '%s' "$KNOWN" | tr ',' ' '); do
+    in_list "$CUR_LIST" "$r" || continue
+    a="$(attempt "$r" unified_store)"
+    if works "$a"; then BEFORE_OK=1; BEFORE_KIND=role; echo "BEFORE | $r opens the store over TCP"
+    else echo "BEFORE | $r does NOT open the store over TCP: $(printf '%s\n' "$a" | head -n 1 | cut -c1-150)"; fi
+  done
+  if [ "$BEFORE_OK" != "1" ] && [ "$CAPPED" = "1" ]; then
+    for c in "$PROBE_ROLE" unified_store; do
+      { [ -n "$c" ] && password_known "$c"; } || continue
+      in_list "$CUR_LIST" "$c" && continue
+      b="$(attempt "$c" unified_store)"
+      if rejected "$b"; then BEFORE_OK=1; BEFORE_KIND=list; CARRIER="$c"; echo "BEFORE | the public port answers: $c is refused by the access list, as expected while it is not on it"; break
+      else echo "BEFORE | $c is neither refused by the access list nor opening the store: $(printf '%s\n' "$b" | head -n 1 | cut -c1-150)"; fi
+    done
+  fi
+}
+
 # ---- --check: read-only ------------------------------------------------------------------------
+# Exit 1 when an --apply with this access list would be REFUSED: the list itself (a role that
+# does not exist or is not a least-privilege login), nothing to compare with BEFORE the change,
+# or a role that leaves the list while it still holds sessions (third review, finding 14: the
+# exit code said "possible" for runs that were refused).
 if [ "$MODE" = "check" ]; then
   echo "=== CHECK | container $CONTAINER | $HP"
   echo "--- rules in force, as the file holds them (pg_hba_file_rules)"
@@ -344,10 +433,27 @@ if [ "$MODE" = "check" ]; then
   echo "--- the cap"
   if [ "$CAPPED" = "1" ]; then echo "  installed      : yes"; echo "  access list    : $CUR_LIST"
   else echo "  installed      : NO - every role is on the public surface"; fi
+  WOULD_REFUSE=0
   if [ -n "$ADD_ROLES$DROP_ROLES" ] || [ "$CAPPED" != "1" ]; then
     echo "  --apply would write the access list: $NEW_LIST"
+    if [ "$LIST_OK" = "1" ]; then
+      before_carrier
+      if [ "$BEFORE_OK" = "1" ]; then
+        if [ "$BEFORE_KIND" = "list" ]; then echo "  an --apply would be CARRIED: the public port answers ($CARRIER is refused by the access list, as before)"
+        else echo "  an --apply would be CARRIED: a role that works now will be compared after"; fi
+      else echo "WARN | an --apply would be REFUSED: nothing proves the public port BEFORE the change (roles with a known password: ${KNOWN:-none})"; WOULD_REFUSE=1; fi
+    fi
+    for r in $(printf '%s' "$LEAVING" | tr ',' ' '); do
+      n="$(settled_sessions "$r")"
+      case "$n" in
+        0) echo "  $r leaves the list: it holds no session over TCP";;
+        [0-9]*) if [ "$SESSIONS_REMAIN" = "1" ]; then echo "  $r leaves the list WITH $n session(s) open over TCP (--sessions-remain given): each is refused at its next connection"
+                 else echo "WARN | an --apply would be REFUSED: $r leaves the list and holds $n session(s) open over TCP - find them first (--sessions-remain takes the cut as it is): $(role_sessions_list "$r")"; WOULD_REFUSE=1; fi;;
+        *) echo "WARN | an --apply would be REFUSED: the sessions of $r could not be counted: $(printf '%s' "$n" | head -n 1 | cut -c1-120)"; WOULD_REFUSE=1;;
+      esac
+    done
   else
-    echo "  --apply would change nothing (no --allow-role, no --drop-role)"
+    echo "  --apply would change nothing (no --allow-role, no --drop-role): its proofs would be taken"
   fi
   echo "  backups in the container: $(docker exec "$CONTAINER" sh -c 'ls -1 "$PGDATA"/pg_hba.conf.bak-* 2>/dev/null | wc -l' | tr -d '\r ')"
   echo "--- measured consequences, now"
@@ -359,22 +465,88 @@ if [ "$MODE" = "check" ]; then
   echo "  client addresses seen by the server         : $(sock_q "select coalesce(string_agg(distinct client_addr::text,','),'none') from pg_stat_activity where backend_type='client backend'")"
   echo "NOTE | the addresses are the Docker bridge gateway: the publish rule masks the origin,"
   echo "       so pg_hba cannot distinguish a local seat from an Internet client. (b) is not settled here."
-  if [ "$LIST_OK" != "1" ]; then echo "WARN | an --apply with this access list would be REFUSED (see the REFUSED lines above). A rollback is not blocked by it."; exit 1; fi
-  exit 0
+  if [ "$LIST_OK" != "1" ]; then echo "WARN | an --apply with this access list would be REFUSED (see the REFUSED lines above). A rollback is not blocked by it."; WOULD_REFUSE=1; fi
+  [ "$WOULD_REFUSE" = "0" ] || echo "CHECK | an --apply would be refused (exit 1)"
+  exit "$WOULD_REFUSE"
 fi
 
 # ---- rollbacks ---------------------------------------------------------------------------------
+# WHAT a --rollback restores is CHOSEN, not "the newest file" (third independent review,
+# 2026-12-12, finding 2). A backup is taken before every write, and a write can be an UNDO:
+#   - after a failed --apply the restored file EQUALS the newest backup: that backup is the
+#     state in force, not a state to go back to - the change to undo is the one BEFORE it;
+#   - an undo write (a role taken off the list) leaves behind a backup that still NAMES a role
+#     that may no longer exist: restored, it would put an INERT entry on the access list, and
+#     every later --apply would be refused until that entry is dropped by hand.
+# So --rollback restores the NEWEST backup that differs from the file in force AND is sound:
+# it carries the cap marker, its access-list rule names only roles that exist, can log in and
+# are not superusers, and no rule of it would stay open to the network. A backup that does not
+# qualify is skipped with a line that says why. --rollback-all restores the OLDEST backup
+# whatever it is (the file before the cap: it leaves a rule open BY DESIGN), and says whether
+# it is byte-identical to the reference myia_postgres/security/pg_hba.conf.pristine.
+backups() { docker exec "$CONTAINER" sh -c 'ls -1 "$PGDATA"/pg_hba.conf.bak-* 2>/dev/null | sort -r' | tr -d '\r'; }
+can_be_restored() {   # $1 = a backup file. Prints the file on stdout when it can serve a --rollback;
+  local list r shape open          # the reason of every refusal goes to stderr
+  local f="$1"
+  docker exec "$CONTAINER" cat "$f" > "$WORK/cand" 2>/dev/null || { echo "SKIP | $f could not be read" >&2; return 1; }
+  [ -s "$WORK/cand" ] || { echo "SKIP | $f is empty: not a file to restore (a copy that failed halfway leaves one)" >&2; return 1; }
+  [ -n "$(sha_file "$HP")" ] && [ "$(sha_file "$f")" = "$(sha_file "$HP")" ] && { echo "SKIP | $f equals the file in force: the change it preceded is already undone" >&2; return 1; }
+  if file_capped "$WORK/cand"; then
+    # A state of the cap: the file it holds must name only roles that exist, can log in and are
+    # not superusers, and must not leave a rule open to the network.
+    list="$(file_list "$WORK/cand")"
+    [ -n "$list" ] || { echo "SKIP | $f carries no access-list rule: not a state of the cap" >&2; return 1; }
+    for r in $(printf '%s' "$list" | tr ',' ' '); do
+      shape="$(role_shape "$r")"
+      case "$shape" in
+        "role=$r super=false login=true") ;;
+        *) echo "SKIP | $f names '$r' on its access list, which is not a least-privilege login any more ($shape): restored, that entry would be inert" >&2; return 1;;
+      esac
+    done
+    open="$(open_rules "$WORK/cand" "$list")"
+    [ -z "$open" ] || { echo "SKIP | $f would leave a rule open to the network: $(printf '%s' "$open" | head -n 1)" >&2; return 1; }
+    printf '%s' "$f"
+    return 0
+  fi
+  # The file BEFORE the cap: it is the file the container had, and restoring it is exactly what
+  # a rollback means. It is checked the way --rollback-all checks it: not empty, readable, and
+  # different from the file in force (already checked above). The line says what it is.
+  echo "INFO | $f does not carry the cap marker: it is the file the container had BEFORE the cap - restoring it removes the cap (the same thing --rollback-all does)" >&2
+  printf '%s' "$f"
+  return 0
+}
 if [ "$MODE" = "rollback" ] || [ "$MODE" = "rollback-all" ]; then
-  if [ "$MODE" = "rollback-all" ]; then bak="$(oldest_backup)"; else bak="$(newest_backup)"; fi
-  [ -n "$bak" ] || { echo "REFUSED | no backup file found in the container ($PGDATA/pg_hba.conf.bak-*): nothing to undo"; exit 3; }
-  if [ "$MODE" = "rollback-all" ] && [ "$CAPPED" != "1" ]; then echo "REFUSED | the cap is not installed: nothing to remove (nothing was written)"; exit 3; fi
-  if [ "$MODE" = "rollback" ] && [ "$CAPPED" != "1" ]; then echo "REFUSED | the cap is not installed: --rollback undoes the last change of an INSTALLED cap. To install the cap again: --apply (nothing was written)"; exit 3; fi
-  # A rollback restores a backup, it does not write one: a second --rollback finds the file equal
-  # to that backup. Said, and left alone, instead of a "done" that changed nothing.
-  if [ -n "$(sha_file "$HP")" ] && [ "$(sha_file "$HP")" = "$(sha_file "$bak")" ]; then echo "NOTHING TO UNDO | $HP already equals $bak (nothing was written)"; exit 0; fi
+  [ "$CAPPED" = "1" ] || { echo "REFUSED | the cap is not installed on $CONTAINER: nothing to undo, nothing to remove. To install it: --apply (nothing was written)"; exit 3; }
+  if [ "$MODE" = "rollback-all" ]; then
+    bak="$(backups | tail -n 1)"
+    [ -n "$bak" ] || { echo "REFUSED | no backup file was found in the container (pg_hba.conf.bak-*): the file before the cap is not there - a human must look (nothing was written)"; exit 3; }
+    docker exec "$CONTAINER" cat "$bak" > "$WORK/cand" 2>/dev/null
+    [ -s "$WORK/cand" ] || { echo "REFUSED | the oldest backup $bak is empty or unreadable: it will not be restored (nothing was written)"; exit 3; }
+    pristine="$REPO_ROOT/myia_postgres/security/pg_hba.conf.pristine"
+    if [ -f "$pristine" ]; then
+      if [ "$(sha256sum "$pristine" | cut -d' ' -f1)" = "$(sha_file "$bak")" ]; then
+        echo "INFO | the oldest backup is byte-identical to the reference myia_postgres/security/pg_hba.conf.pristine"
+      else
+        echo "INFO | the oldest backup differs from the reference myia_postgres/security/pg_hba.conf.pristine: it is still the file this container had before the cap (that is what a --rollback-all restores)"
+      fi
+    fi
+  else
+    bak=""
+    for f in $(backups); do
+      bak="$(can_be_restored "$f")" && break
+      bak=""
+    done
+    [ -n "$bak" ] || { echo "NOTHING TO UNDO | every backup was skipped (the SKIP lines above say why): no change of this script is in force to undo, or the way back is --rollback-all (nothing was written)"; exit 0; }
+  fi
   echo "RESTORE | $bak -> $HP"
   restore_backup "$bak" || { echo "ROLLBACK FAILED | a human must look at $HP"; exit 5; }
   docker exec "$CONTAINER" cat "$HP" > "$WORK/current" 2>/dev/null
+  # A restore of the file BEFORE the cap removes the cap: the TCP surface goes back to the open
+  # rule of the image, and every role of the store is reachable again. It is the way back, but it
+  # is a notable consequence: it is said out loud, here and now (third independent review).
+  if ! file_capped "$WORK/current"; then
+    echo "WARN | the restored file does not carry the cap: the cap is REMOVED and the TCP surface goes back to the open rule of the image (every role of the store is reachable again). This is the way back from the #5072 (b) phase 1."
+  fi
   # What the restored file holds: the cap and its list, or the open rule of the image.
   if file_capped "$WORK/current"; then AFTER_LIST="$(file_list "$WORK/current")"; AFTER="cap, access list: $AFTER_LIST"; else AFTER_LIST="unified_store"; AFTER="no cap - the open rule of the image"; fi
   echo "  restored state: $AFTER"
@@ -409,75 +581,81 @@ if [ "$MODE" = "rollback" ] || [ "$MODE" = "rollback-all" ]; then
 fi
 
 # ---- apply ------------------------------------------------------------------------------------
-# Nothing to do when the list is already the one asked for: say it, prove, and leave.
+# "The list is already the one asked for" is a state to PROVE, not to assert (third independent
+# review, 2026-12-12, finding 10): the proofs are taken whether or not this run writes.
+WRITE=1
 if [ "$CAPPED" = "1" ] && [ "$NEW_LIST" = "$CUR_LIST" ]; then
-  echo "NOTHING TO DO | the access list is already: $CUR_LIST (nothing was written)"
-  exit 0
+  echo "NOTHING TO DO | the access list is already: $CUR_LIST (nothing was written by this run). The proofs are taken anyway."
+  WRITE=0
 fi
 
-# The roles concerned by the change (on the list before, or after) whose password is known here.
-# A role without one is on the list but is not proven here (create-seat-role.sh proves its own,
-# through --probe-role). A role that LEAVES the list with its password given (--probe-role) is
-# compared too: it works now, and must be refused after.
-KNOWN=""
-for r in $(printf '%s' "$CUR_LIST,$NEW_LIST" | tr ',' ' '); do password_known "$r" && KNOWN="$(list_add "$KNOWN" "$r")"; done
-
-# Before the change: a role that works now must work after it. At least one known role that is
-# already on the surface must open the store now, otherwise there is nothing to compare with.
-BEFORE_OK=0; BEFORE_KIND=""; CARRIER=""
-for r in $(printf '%s' "$KNOWN" | tr ',' ' '); do
-  in_list "$CUR_LIST" "$r" || continue
-  a="$(attempt "$r" unified_store)"
-  if works "$a"; then BEFORE_OK=1; BEFORE_KIND=role; echo "BEFORE | $r opens the store over TCP"
-  else echo "BEFORE | $r does NOT open the store over TCP: $(printf '%s\n' "$a" | head -n 1 | cut -c1-150)"; fi
-done
-# The other carrier (see the header): a role whose password is known here is NOT on the list
-# yet, and the list REFUSES it. That refusal comes from pg_hba, so it proves the public port
-# answers. Candidates, in order: the probe role (a seat being created), then the shared role
-# (once it has left the list: that is what carries a role taken off the list).
-if [ "$BEFORE_OK" != "1" ] && [ "$CAPPED" = "1" ]; then
-  for c in "$PROBE_ROLE" unified_store; do
-    { [ -n "$c" ] && password_known "$c"; } || continue
-    in_list "$CUR_LIST" "$c" && continue
-    b="$(attempt "$c" unified_store)"
-    if rejected "$b"; then BEFORE_OK=1; BEFORE_KIND=list; CARRIER="$c"; echo "BEFORE | the public port answers: $c is refused by the access list, as expected while it is not on it"; break
-    else echo "BEFORE | $c is neither refused by the access list nor opening the store: $(printf '%s\n' "$b" | head -n 1 | cut -c1-150)"; fi
+if [ "$WRITE" = "1" ]; then
+  # A role that leaves the list cuts what still connects with it, at its next connection (third
+  # review, finding 7: a --drop-role of the shared role was the one gesture that could refuse
+  # the 9 seats in one line). The sessions are measured and listed; --sessions-remain takes the
+  # cut as it is, and says so.
+  for r in $(printf '%s' "$LEAVING" | tr ',' ' '); do
+    n="$(settled_sessions "$r")"
+    case "$n" in
+      0) ;;
+      [0-9]*) if [ "$SESSIONS_REMAIN" != "1" ]; then
+                 echo "REFUSED | --drop-role $r: that role holds $n session(s) open over TCP. Each would be refused at its next connection. Find them first; --sessions-remain takes the cut as it is (nothing was written)"
+                 echo "REFUSED | sessions of $r: $(role_sessions_list "$r")"
+                 exit 3
+               fi
+               echo "WARN | $r leaves the access list WITH $n session(s) open over TCP (--sessions-remain given): each is refused at its next connection";;
+      *) echo "REFUSED | --drop-role $r: the sessions of that role could not be counted, so the cut cannot be measured: $(printf '%s' "$n" | head -n 1 | cut -c1-120) (nothing was written)"; exit 3;;
+    esac
   done
-fi
-[ "$BEFORE_OK" = "1" ] || { echo "REFUSED | nothing proves the public port BEFORE the change (roles with a known password: ${KNOWN:-none}) - nothing changed"; exit 3; }
 
-# The new rules go FIRST, before the loopback trust rules: pg_hba applies the FIRST rule that
-# matches, so the administration rule must come before "host all all 127.0.0.1/32 trust",
-# otherwise the administration role would never be asked for its password.
-stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-if [ "$CAPPED" = "1" ]; then note="# Updated ${stamp:0:4}-${stamp:4:2}-${stamp:6:2} by myia-ai-01:postgres. Previous content: pg_hba.conf.bak-$stamp"
-else note="# Added ${stamp:0:4}-${stamp:4:2}-${stamp:6:2} by myia-ai-01:postgres. Previous content: pg_hba.conf.bak-$stamp"; fi
-build_new "$WORK/current" "$NEW_LIST" "$note"
-grep -q '#5072 (b) phase 1' "$WORK/new" || { echo "STOP | the new file does not carry the marker - nothing was written"; exit 3; }
-grep -q '^host    unified_store   store_admin    127.0.0.1/32    scram-sha-256$' "$WORK/new" || { echo "STOP | the administration rule is missing from the new file - nothing was written"; exit 3; }
-grep -q "^host    unified_store   $NEW_LIST   all             scram-sha-256\$" "$WORK/new" || { echo "STOP | the access-list rule is missing from the new file - nothing was written"; exit 3; }
+  before_carrier
+  [ "$BEFORE_OK" = "1" ] || { echo "REFUSED | nothing proves the public port BEFORE the change (roles with a known password: ${KNOWN:-none}) - nothing changed"; exit 3; }
 
-# A rule that would stay open defeats the cap: refuse BEFORE writing anything.
-open="$(open_rules "$WORK/new" "$NEW_LIST")"
-[ -z "$open" ] || { echo "STOP | the new file would leave a rule open to the network - nothing was written:"; printf '%s\n' "$open" | sed 's/^/       /'; exit 3; }
+  # The new rules go FIRST, before the loopback trust rules: pg_hba applies the FIRST rule that
+  # matches, so the administration rule must come before "host all all 127.0.0.1/32 trust",
+  # otherwise the administration role would never be asked for its password.
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  if [ "$CAPPED" = "1" ]; then note="# Updated ${stamp:0:4}-${stamp:4:2}-${stamp:6:2} by myia-ai-01:postgres. Previous content: pg_hba.conf.bak-$stamp"
+  else note="# Added ${stamp:0:4}-${stamp:4:2}-${stamp:6:2} by myia-ai-01:postgres. Previous content: pg_hba.conf.bak-$stamp"; fi
+  build_new "$WORK/current" "$NEW_LIST" "$note"
+  grep -q '#5072 (b) phase 1' "$WORK/new" || { echo "STOP | the new file does not carry the marker - nothing was written"; exit 3; }
+  grep -q '^host    unified_store   store_admin    127.0.0.1/32    scram-sha-256$' "$WORK/new" || { echo "STOP | the administration rule is missing from the new file - nothing was written"; exit 3; }
+  grep -q "^host    unified_store   $NEW_LIST   all             scram-sha-256\$" "$WORK/new" || { echo "STOP | the access-list rule is missing from the new file - nothing was written"; exit 3; }
 
-# The backup is never overwritten: two changes stamped with the same second would otherwise
-# replace the file-before-change by an already changed one.
-docker exec -u postgres "$CONTAINER" sh -c '[ -e "$2" ] && exit 3; cp -p "$1" "$2"' sh "$HP" "$HP.bak-$stamp" \
-  || { echo "STOP | the backup copy failed, or $HP.bak-$stamp already exists - the server still runs the old rules"; exit 3; }
-put_file "$WORK/new" || { echo "STOP | the new file could not be written - the server still runs the old rules"; exit 3; }
-if [ "$(sha256sum "$WORK/new" | cut -d' ' -f1)" != "$(sha_file "$HP")" ]; then
-  echo "STOP | the file was not written as prepared - restoring the previous one"
-  restore_backup "$HP.bak-$stamp" && { echo "ROLLED BACK | previous rules restored on $CONTAINER"; exit 4; }
-  echo "ROLLBACK FAILED | a human must look at $HP"; exit 5
-fi
-reload_wait
-errs="$(hba_errors)"
-if [ "$errs" != "0" ]; then
-  echo "STOP | the new file does not parse ($errs errors): $(sock_q "select string_agg(line_number||': '||error,' | ') from pg_hba_file_rules where error is not null" | cut -c1-200)"
-  echo "STOP | restoring the previous file"
-  restore_backup "$HP.bak-$stamp" && { echo "ROLLED BACK | previous rules restored on $CONTAINER"; exit 4; }
-  echo "ROLLBACK FAILED | a human must look at $HP"; exit 5
+  # A rule that would stay open defeats the cap: refuse BEFORE writing anything.
+  open="$(open_rules "$WORK/new" "$NEW_LIST")"
+  [ -z "$open" ] || { echo "STOP | the new file would leave a rule open to the network - nothing was written:"; printf '%s\n' "$open" | sed 's/^/       /'; exit 3; }
+
+  # The backup is never overwritten: two changes stamped with the same second would otherwise
+  # replace the file-before-change by an already changed one. It is written aside under a name
+  # the backups glob does not see, and renamed over its final name only once it is
+  # byte-identical to the file it copies (third review, finding 16: a copy that failed halfway
+  # used to leave a truncated file among the backups, and an empty file parses with 0 errors).
+  docker exec -u postgres "$CONTAINER" sh -c \
+    '[ -e "$2" ] && exit 3; cp -p "$1" "$3" || exit 4; chmod 600 "$3"; [ "$(sha256sum < "$1")" = "$(sha256sum < "$3")" ] || { rm -f "$3"; exit 5; }; mv -f "$3" "$2"' \
+    sh "$HP" "$HP.bak-$stamp" "$HP.newbak-5072" \
+    || { echo "STOP | the backup could not be taken (it already exists under that second, or the copy came out different) - the server still runs the old rules"; exit 3; }
+  put_file "$WORK/new" || { echo "STOP | the new file could not be written - the server still runs the old rules"; exit 3; }
+  if [ "$(sha256sum "$WORK/new" | cut -d' ' -f1)" != "$(sha_file "$HP")" ]; then
+    echo "STOP | the file was not written as prepared - restoring the previous one"
+    restore_backup "$HP.bak-$stamp" && { echo "ROLLED BACK | previous rules restored on $CONTAINER"; exit 4; }
+    echo "ROLLBACK FAILED | a human must look at $HP"; exit 5
+  fi
+  # The proofs measure the LOADED rules: a reload that was not seen means the proofs below
+  # would measure the previous ones - the header says the wait is honoured, so it is (third
+  # review, finding 13: this status was discarded).
+  if ! reload_wait; then
+    echo "STOP | the reload was not seen within 10 s: the proofs would measure the previous rules - restoring the previous file"
+    restore_backup "$HP.bak-$stamp" && { echo "ROLLED BACK | previous rules restored on $CONTAINER"; exit 4; }
+    echo "ROLLBACK FAILED | a human must look at $HP"; exit 5
+  fi
+  errs="$(hba_errors)"
+  if [ "$errs" != "0" ]; then
+    echo "STOP | the new file does not parse ($errs errors): $(sock_q "select string_agg(line_number||': '||error,' | ') from pg_hba_file_rules where error is not null" | cut -c1-200)"
+    echo "STOP | restoring the previous file"
+    restore_backup "$HP.bak-$stamp" && { echo "ROLLED BACK | previous rules restored on $CONTAINER"; exit 4; }
+    echo "ROLLBACK FAILED | a human must look at $HP"; exit 5
+  fi
 fi
 echo "--- rules now in force, as the file holds them"; hba_rules | sed 's/^/  /'
 
@@ -526,6 +704,10 @@ case "$sock_admin" in
 esac
 
 if [ "$fail" -ne 0 ]; then
+  if [ "$WRITE" = "0" ]; then
+    echo "PROOF FAILED | nothing was written by this run: the access list asked for is in place and does NOT prove - a human must look at $HP"
+    exit 4
+  fi
   echo "STOP | a proof failed - restoring the previous file"
   restore_backup "$HP.bak-$stamp" || { echo "ROLLBACK FAILED | a human must look at $HP"; exit 5; }
   ok_after=0
@@ -549,6 +731,16 @@ if [ "$fail" -ne 0 ]; then
   exit 5
 fi
 
-echo "APPLIED | access list on $CONTAINER: $NEW_LIST | at $(date -u +%Y-%m-%dT%H:%M:%SZ) | backup $HP.bak-$stamp"
-echo "ROLLBACK | bash $0 --rollback --container $CONTAINER"
+# The way back, with the flags this run needed (third review, finding 11: the hint used to be
+# printed without the ones that make it run).
+rollback_hint="bash $0 --rollback --container $CONTAINER"
+[ "$HOST_PORT" != "5433" ] && rollback_hint="$rollback_hint --host-port $HOST_PORT"
+[ "$ALLOW_PROD" = "1" ] && rollback_hint="$rollback_hint --allow-production"
+if [ "$WRITE" = "1" ]; then
+  echo "APPLIED | access list on $CONTAINER: $NEW_LIST | at $(date -u +%Y-%m-%dT%H:%M:%SZ) | backup $HP.bak-$stamp"
+  echo "ROLLBACK | $rollback_hint"
+else
+  echo "PROVEN | the access list in place on $CONTAINER ($CUR_LIST) proves as it stands: nothing was written by this run"
+  echo "ROLLBACK | $rollback_hint"
+fi
 exit 0

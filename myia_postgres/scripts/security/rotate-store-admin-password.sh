@@ -70,6 +70,15 @@ if [ "$ENV_EXPLICIT" = "1" ] && [ -z "${PG_CONTAINER:-}" ]; then
   echo "REFUSED | --env-file given without PG_CONTAINER: a rehearsal must name its container explicitly"
   exit 3
 fi
+# The other side of that interlock (third independent review, 2026-12-12, finding 17): the
+# PRODUCTION container with ANOTHER env file than myia_postgres/.env. The password would be
+# rotated on production and the new value stored elsewhere: myia_postgres/.env would stay stale
+# ("PASS | stored"), and with it every loopback proof of the cap script on production.
+ENV_GIVEN="$(abs_dir "$(dirname "$ENV_FILE")")/$(basename "$ENV_FILE")"
+if [ "$ENV_EXPLICIT" = "1" ] && [ "$CONTAINER" = "postgres_production" ] && [ "$ENV_GIVEN" != "$APP_ROOT/.env" ]; then
+  echo "REFUSED | postgres_production with another env file than $APP_ROOT/.env: the new password would be stored elsewhere and the production file would stay stale (nothing changed)"
+  exit 3
+fi
 
 stored() { grep -E "$ADMIN_LINE" "$1" | head -n 1 | cut -d= -f2- | tr -d '\r'; }
 

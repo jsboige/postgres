@@ -237,6 +237,64 @@ création avant le plafond, sous le plafond, et après le geste 8 ; retrait d'un
 retours arrière ; pannes injectées (preuve qui échoue après l'inscription, rôle qui ne peut pas être prouvé,
 port erroné) : dans chaque cas, **aucun rôle ne reste** derrière l'exécution qui a échoué.
 
+**Troisième revue indépendante (12/12)** : 3 constats importants et 14 détails, tous vérifiés par mesure
+avant d'être corrigés, puis rejoués sur un conteneur jetable (`pg-reh5`, PG 18.7, port 55437).
+
+Les constats importants :
+
+1. **Le geste 8 cassait la surveillance.** Une fois le compte partagé hors de la liste d'accès, le serveur le
+   refuse *avant* le mot de passe : c'est une réponse du serveur, pas un port mort. La sonde de la section 6
+   du balayage la lisait « PG FAIL », et le skill prescrivait alors un **redémarrage de la production à chaque
+   cycle**. Corrigé : la sonde vit maintenant dans son propre script (`pg_handshake_probe.ps1`), qui lit la
+   règle d'accès en vigueur et distingue les trois cas — `PG OK`, `PG OK (access list)` (l'état attendu après
+   le geste 8) et `PG FAIL` (dont le cas alarmant : un refus alors que le compte partagé est *encore* sur la
+   liste, ce qui signifie que les sièges sont coupés).
+2. **La sémantique de `--rollback`.** Le script choisissait la sauvegarde la plus récente, sans vérifier qu'elle
+   était restaurable : une sauvegarde tronquée, vide, ou égale au fichier en force, pouvait être restaurée à la
+   place. Corrigé : chaque sauvegarde est examinée avant d'être retenue (non vide, lisible, différente du
+   fichier en force, une liste d'accès dont les rôles existent encore et ne sont pas superutilisateurs, aucune
+   règle ouverte), et chaque refus est dit avec sa raison. La sauvegarde **d'avant le plafond** est aussi
+   restaurable : c'est le fichier que le conteneur avait — et la ligne qui le dit annonce que le plafond est
+   retiré et que la surface TCP redevient ouverte.
+3. **La remise du mot de passe par `stdin`.** Une seule tentative : si la livraison arrive vide, la preuve
+   échoue et le script concluait à tort. Corrigé : trois tentatives, et après trois réponses vides la ligne
+   dit `NO-VERDICT` — jamais lu comme une preuve. *Mesuré le 12/12 : 0 livraison vide en 300 tentatives sur un
+   serveur au repos ; celle vue le 11/12 était juste après un démarrage. La reprise reste, elle est peu coûteuse.*
+
+Les détails corrigés : le verrou `$PGDATA` sous `set -u` (le script sortait en 127 au lieu de refuser) ;
+le `--rollback` sur un conteneur jamais plafonné (il sortait en 1 au lieu de 3) ; l'en-tête et l'usage des
+deux scripts (ils annonçaient des options qui n'existaient pas) ; le rechargement dont le statut était
+ignoré ; la sauvegarde copiée à moitié (une sauvegarde tronquée parmi les sauvegardes, et un fichier vide
+passe le contrôle de syntaxe) ; le verrou de rotation du mot de passe d'administration (production + un autre
+fichier `.env` : le nouveau mot de passe aurait été stocké ailleurs et le fichier de production serait resté
+faux) ; le retrait d'un rôle qui tient encore des sessions TCP (il est mesuré, les sessions sont listées, et
+`--sessions-remain` prend la coupure telle quelle) ; `NOTHING TO DO` qui n'affirmait rien ; l'exit code du
+`--check` (0 pour une exécution qui serait refusée) ; la longueur du nom de rôle (63 octets PostgreSQL) et
+la lettre de lecteur d'une machine ; `has_table_privilege` avec une liste séparée par des virgules (**ANY** :
+un rôle ne détenant que SELECT passait le test des quatre droits — mesuré le 12/12) ; le fichier « pending »
+écrit **avant** que le rôle existe ; le piège d'interruption (INT, TERM, HUP) qui prend back ce que le run a
+créé ; l'existence du rôle vérifiée après `CREATE ROLE` ; la preuve de l'absence d'un rôle supprimé (le
+« n'existe pas » et le « mot de passe refusé » sont deux choses différentes) ; l'instruction d'administration
+prouvée sur la base du store et non sur `postgres` ; la preuve que le retrait a bien eu lieu, lue dans le
+**fichier en vigueur** et non dans le code de retour du script ; le code de retour de la sonde de
+poignée de main ; la sonde de l'étape 1 qui mesurait le compte partagé alors qu'il est hors de la liste (elle
+bascule sur le socket local, et le dit) ; la sonde de l'étape 1 qui exigeait l'absence de toute appartenance
+(le groupe `store_fleet` en est une, attendue dès l'étape 2) ; le chemin TCP de la preuve de l'administration
+choisi **par mesure** (un mot de passe volontairement faux doit être refusé d'abord, sinon le chemin ne
+prouve rien).
+
+Rejoué sur le conteneur jetable après les corrections : création de siège avant / sous le plafond / après le
+geste 8 ; retrait d'un siège et du groupe ; installation, mise à jour, `NOTHING TO DO`, `--rollback` (jusqu'au
+fichier d'avant le plafond), `--rollback-all` ; refus de la liste vide ; garde des sessions (refus avec la
+liste des sessions, puis coup assumé avec `--sessions-remain`) ; refus de `--check` (exit 1) ; **interruption
+à quatre délais** (rien ne reste derrière, à chaque fois) ; interruption pendant un changement de liste (le
+fichier reste entier et valide, 0 erreur de parsing) ; sonde de poignée de main avant / après le geste 8 ;
+balayage complet en mode rehearsalé ; sonde de l'étape 1 en TCP et sur socket (**14/14**).
+
+Le balayage et la sonde de poignée de main acceptent maintenant des paramètres (`-Container`,
+`-PublishedPort`, `-PublicHost`, `-PublicPort`) : sans eux, la répétition du balayage ne pouvait se faire que
+sur la production — ce qui est précisément ce que l'incident du 11/12 a montré comme dangereux.
+
 ## Retour arrière — l'ordre
 
 Chaque geste a le sien ; ils se jouent dans cet ordre, car chacun suppose le précédent défait :
@@ -244,12 +302,25 @@ Chaque geste a le sien ; ils se jouent dans cet ordre, car chacun suppose le pr�
 | À défaire | Commande | Effet |
 | --- | --- | --- |
 | Le geste 8 | `apply-5072-step2-hba.sh --apply --allow-role unified_store` | le compte partagé revient sur la liste (mesuré) |
-| Un siège | `create-seat-role.sh --seat-path … --remove` | sorti de la liste d'abord (refus prouvé), sessions closes, rôle supprimé, absence prouvée |
-| Le plafond | `apply-5072-step2-hba.sh --rollback` (dernier changement) ou `--rollback-all` (tout le plafond) | fichier d'origine restauré, règle ouverte de retour |
-| Le groupe | `create-seat-role.sh --remove-group` | droits retirés en une transaction ; refusé tant qu'un siège existe |
+| Un siège | `create-seat-role.sh --seat-path … --remove --container postgres_production --allow-production` | sorti de la liste d'abord (refus prouvé, **lu dans le fichier en vigueur**), sessions closes, rôle supprimé, absence prouvée |
+| Le plafond | `apply-5072-step2-hba.sh --rollback --container postgres_production --allow-production` (dernier changement) ou `--rollback-all` (tout le plafond) | fichier d'origine restauré, règle ouverte de retour |
+| Le groupe | `create-seat-role.sh --remove-group --container postgres_production --allow-production` | droits retirés en une transaction ; refusé tant qu'un siège existe |
 | L'étape 1 | `apply-5072-step1-production.sh rollback` | **refusé** tant qu'un siège, le groupe ou le plafond sont en place |
 
-Sur la production, chacun de ces gestes porte `--allow-production`.
+Sur la production, chacun de ces gestes porte `--allow-production` **et** `--container postgres_production` :
+la commande de retour arrière imprimée par le script porte les deux (mesuré, 12/12).
+
+**Ce que `--rollback` restaure, et pourquoi c'est plus précis qu'avant** : la sauvegarde la plus récente
+**restaurable** — non vide, lisible, différente du fichier en vigueur, et une liste d'accès dont chaque rôle
+existe encore, peut se connecter et n'est pas superutilisateur. Une sauvegarde qui ne qualifie pas est
+**sauteée**, avec la raison en clair. Deux cas particuliers :
+
+- une sauvegarde **d'avant le plafond** est restaurable : c'est le fichier que le conteneur avait. Le script
+  l'annonce alors par un `WARN` explicite — le plafond est **retiré**, la surface TCP redevient la règle
+  ouverte de l'image, et tout rôle du store redevient joignable ;
+- une sauvegarde **égale au fichier en vigueur** est sautée : le changement qu'elle précédait est déjà défait.
+
+Si aucune sauvegarde ne qualifie, le script répond `NOTHING TO UNDO` et **n'écrit rien** (exit 0).
 
 ## Le plan, geste par geste — à soumettre au user avant application
 
@@ -295,10 +366,11 @@ Les sept fichiers de cette étape sont dans le dépôt :
 | Fichier | Rôle |
 | --- | --- |
 | `myia_postgres/scripts/security/create-seat-role.sh` | le rôle nominatif d'un siège : création, `--remove`, `--remove-group`, `--check` |
-| `myia_postgres/scripts/security/apply-5072-step2-hba.sh` | le plafond `pg_hba` : `--check`, `--apply` (installation et mise à jour de la liste), `--rollback`, `--rollback-all` |
+| `myia_postgres/scripts/security/apply-5072-step2-hba.sh` | le plafond `pg_hba` : `--check`, `--apply` (installation et mise à jour de la liste), `--rollback`, `--rollback-all`, `--sessions-remain` |
 | `myia_postgres/scripts/security/cap-with-seat.sh` | donne au script du plafond le mot de passe d'un siège, lu dans **son** fichier, sans l'afficher |
 | `myia_postgres/scripts/security/apply-5072-step1.sh` et `…-production.sh` | l'étape 1, jouée en production ; son retour arrière est gardé |
 | `myia_postgres/scripts/security/rotate-store-admin-password.sh` | la rotation du mot de passe d'administration (`--check` pour la preuve seule) |
+| `myia_postgres/scripts/monitoring/pg_handshake_probe.ps1` | les deux poignées de main PostgreSQL de la surveillance, avec leurs paramètres (répétition sur conteneur jetable) |
 | `myia_postgres/security/pg_hba.conf.pristine` | la référence : copie bit à bit du `pg_hba.conf` de production avant le plafond (sha256 `31f65ccbe621d83a6ac98fad2428bc075a05a566a32bc869da7313b9e34a7349`) |
 
 Sur la production, `<fichier siège>` est un fichier **neuf**, ignoré par git, hors de `myia_postgres/.env`
@@ -348,6 +420,16 @@ bash myia_postgres/scripts/security/cap-with-seat.sh <fichier d'un siège> seat.
      --probe-role seat.<machine>.<workspace> --allow-production
 ```
 
+Le script **refuse** ce geste tant que le compte partagé tient une session ouverte en TCP : chaque session
+serait refusée à sa prochaine connexion, et les sièges qui n'ont pas basculé cesseraient d'écrire. Les
+sessions en cause sont **listées** ; `--sessions-remain` prend la coupure telle quelle, une fois que le
+basculement des neuf sièges est vérifié. Mesuré le 12/12 sur conteneur jetable : refus avec la liste
+(`unified_store … active`), puis coup assumé avec l'avertissement.
+
+Après le geste 8, la sonde de la surveillance lit `PG OK (access list)` sur les deux chemins : c'est l'état
+attendu, **pas** une panne. Un `PG FAIL` dans cet état signifierait que le port public ne répond plus — le
+restart unitaire du conteneur s'applique alors, comme avant.
+
 **Un siège s'en va, ou a perdu son mot de passe** (il est alors recréé juste après) :
 
 ```bash
@@ -360,6 +442,17 @@ bash myia_postgres/scripts/security/create-seat-role.sh --seat-path <machine>:<w
 bash myia_postgres/scripts/security/apply-5072-step2-hba.sh --check --container postgres_production
 bash myia_postgres/scripts/security/rotate-store-admin-password.sh --check
 ```
+
+**Le mot de passe d'un siège, remis en un seul fichier neuf** — le script écrit d'abord
+`<fichier>.pending`, puis le renomme sur `<fichier>` à la fin : une exécution interrompue laisse les
+identifiants **sur le disque**, pas nulle part. Le fichier `pending` est effacé quand le rôle est remis ou
+quand le mot de passe est livré. Le fichier et son jumeau `.pending` doivent tous deux être ignorés par git :
+le script le refuse sinon.
+
+**La fin d'une exécution interrompue** : le script prend back ce qu'il a créé (rôle sorti de la liste d'accès,
+rôle supprimé, groupe supprimé s'il était de ce run) et dit `nothing of this run is left` ; si l'annulation
+n'aboutit pas, il sort en 5, dit ce qui reste, et **garde** le fichier `pending` (il porte le mot de passe).
+Mesuré le 12/12 à quatre délais d'interruption : rien ne restait derrière à chaque fois.
 
 ### Décision déjà rendue, à ne plus redemander
 
