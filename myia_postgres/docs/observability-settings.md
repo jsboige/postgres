@@ -1,7 +1,7 @@
 # Server observability — `log_lock_waits` and `track_io_timing`
 
-Status: **NOT applied to production as of 2026-12-12** (open host incident on ai-01, see below).
-Planned: at the next sweep after the incident is closed, unless the user says no.
+Status: **applied in production on 2026-12-13** (07:27Z, reload only, no session cut).
+Rollback: two `ALTER SYSTEM RESET` + `pg_reload_conf()` — see "Rollback" below.
 
 ## Why
 
@@ -35,9 +35,11 @@ fixed by the client, not by the host.
 | `track_io_timing` | `off` | `on` | reload only | one clock read per I/O | nothing in the log; `pg_stat_io.read_time` / `write_time` stop being 0 |
 
 Both have context `sighup`: `pg_reload_conf()` applies them, no session is cut,
-`pending_restart` stays false. The store's other custom settings already live in
-`postgresql.auto.conf` through `ALTER SYSTEM` (`shared_buffers`, `work_mem`,
-`max_connections`, `ssl`…), so this is the established mechanism of the lane.
+`pending_restart` stays false. The mechanism is the lane's established one:
+`ALTER SYSTEM` writes `postgresql.auto.conf`, which already carried
+`idle_in_transaction_session_timeout = '300s'` (07/11) next to the `ssl` lines
+the image writes at initdb. (`shared_buffers`, `work_mem` and `max_connections`
+are the image's defaults in `postgresql.conf`, not entries of that file.)
 
 ## What the rehearsal showed (2026-12-12, PG 18.7, throwaway container)
 
@@ -99,6 +101,25 @@ Then verify: the check above shows `on | configuration file | f` twice; the
 container is still `Up (healthy)`; the handshakes of the sweep still read
 `PG OK`; sessions open before the reload are still listed in `pg_stat_activity`
 (a reload cuts none).
+
+## What the production apply showed (2026-12-13, 07:27Z)
+
+- Preconditions read at the time: the rehearsal had exited 0 (16/16, throwaway
+  PG 18.7); the host incident was closed (Docker Desktop restarted by the user at
+  22:39:56Z); the Docker VM had 32.6 GiB available, 11.9 GiB of swap free and
+  40 MB dirty.
+- `pg_reload_conf()` returned `t`. Afterwards `pg_settings` reads
+  `on | configuration file | f` for both settings, and `pg_file_settings`
+  reports `applied = t` with no error.
+- **No session was cut**: the server log carries no
+  `terminating connection due to administrator command` and no
+  `server process ... was terminated` between 07:00Z and 07:35Z. The session
+  count moves on its own (48 → 61 → 45 within ten minutes) because the seats'
+  clients recycle their connections — the log shows `Connection reset by peer`,
+  which is the client closing.
+- `pg_stat_io` stopped reporting zeros: `read_time` went from 0 to 2.82 ms over
+  665 882 relation reads, `write_time` 7.61 ms.
+- Both handshakes kept answering `PG OK` (published port and public address).
 
 ## Rollback
 
