@@ -142,3 +142,37 @@ SQL
    `read_time / reads` for `client backend` / `relation`, and at the memory of
    the Docker VM.
 3. The sweep skill carries the counting recipe (§1c).
+
+## First readings (2026-12-13, window 07:30Z → 19:00Z)
+
+Read with `python -I scripts/monitoring/pg_serverlog_scan.py` on a
+`docker logs -t --since 2026-12-13T07:30:00Z` dump (1 746 entries, 11.5 h).
+
+- **One named lock wait.** 10:07:54Z: five sessions `still waiting for
+  ShareLock on transaction 5386586`, `Process holding the lock: 43348`, while
+  inserting an index tuple in `roosync_dashboard_locks`; statement
+  `INSERT INTO roosync_dashboard_locks (lock_key, holder, acquired_at) VALUES
+  ($1, $2::jsonb, NOW()) ON CONFLICT (lock_key) DO NOTHING`. All five acquired
+  it after 3 160–3 175 ms. No cancellation and no deadlock in that hour.
+- **Four statement timeouts, none of them a lock.** 15:00:40Z → 15:00:58Z, the
+  same statement four times, and no `still waiting for` line in that window:
+  `SELECT * FROM roosync_dashboard_messages WHERE archived_at IS NOT NULL AND
+  (EXISTS (... tags ...) OR content ~* $2) AND dashboard_key = $3 ORDER BY
+  created_at ASC, id ASC`. It is the `census` of an ai-01 RSM client
+  (`[archive-pg] tagged census timed out`, four keys, tags degraded/repaired),
+  cut by the client's own archive pool (`ARCHIVE_STATEMENT_TIMEOUT_MS = 2500`,
+  `ARCHIVE_BATCH_TIMEOUT_MS = 3000` in `roosync-dashboard-store.ts`).
+  Server-side, the same shape with nothing matching costs 473–531 ms on keys
+  holding 24–45 MB of archived bodies, every block already in cache; one
+  colder key (`global`) paid 261 ms of reads for 1 826 blocks. **Why it
+  crossed 2.5 s at 15:00Z is not established**: durations are not logged
+  (`log_min_duration_statement = -1`).
+- **I/O time of the clients.** Row `client backend` / `relation` / `normal`:
+  114 233 blocks read between the 07:30Z and the 19:00Z reading, for 33.9 s in
+  total — about 0.3 ms per block. Since the server start the database served
+  99.79 % of block requests from `shared_buffers` (1 GiB).
+- **Still not measured.** WAL times read 0 because `track_wal_io_timing` is
+  `off` (default). `pg_stat_database.temp_bytes` reads 1.19 GB since the
+  server start and `log_temp_files` is `-1`, so the statements that spill are
+  not named. Both would be new settings: rehearse, then announce, as for the
+  first two.
