@@ -34,7 +34,9 @@ docker exec -it postgres_production psql -U unified_store -d unified_store
 # psql shell (administration : migrations, restore, rôles) - socket local, pas de mot de passe
 docker exec -it postgres_production psql -U store_admin -d unified_store
 
-# Apply a migration (from roo-state-manager, source of truth for the schema)
+# Apply a migration (from roo-state-manager, source of truth for the schema) - rehearse it on a
+# throwaway container first, one statement at a time on the live store; each migration applied is
+# recorded in docs/ (procedure: docs/migration-014-census-indexes.md)
 Get-Content d:\roo-extensions\mcps\internal\servers\roo-state-manager\migrations\001_init_unified_store.sql -Raw |
   docker exec -i postgres_production psql -U store_admin -d unified_store -v ON_ERROR_STOP=1
 ```
