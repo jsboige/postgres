@@ -1,0 +1,332 @@
+<#
+.SYNOPSIS
+    Who connects to the published PostgreSQL port: paired snapshots, host side and server side. Read-only.
+
+.DESCRIPTION
+    The server sees one source address for every session (the Docker gateway, 172.17.0.1) and
+    log_connections is off: the server log cannot tell a seat from a stranger, not even for a
+    refused password. The host can. The published port is a host socket, so Get-NetTCPConnection
+    gives the real peer address of each connection.
+
+    Fleet sessions come and go by dozens a minute, machine by machine. A few paired snapshots
+    (peer address on the host, fleet lane on the server through pg_stat_activity.application_name)
+    therefore let an address be matched to a machine. An address is ATTRIBUTED when, in every
+    snapshot where it holds a connection, that machine holds about the same number of sessions
+    (within 2, the two readings being a second apart), and the machine is not left with several
+    sessions while the address is gone (one snapshot of skew allowed). Three snapshots with a
+    connection are the minimum: below that, nothing is concluded. When several machines pass the
+    tolerance, the smallest distance over all snapshots decides; a tie is reported ambiguous.
+    Addresses change; re-measure, never copy the table below.
+
+    Measured on production 2026-12-15 (three 8-snapshot runs, 07:26-08:02Z): 51.75.200.22 = web2,
+    37.187.180.135 = web1, 127.0.0.1 = ai-01, 92.184.113.10 = po-2027, 192.168.0.54 = po-2028
+    (one run, same profile as 6,6,6 with one hole). Nothing is written anywhere.
+
+.PARAMETER Container       container name (default postgres_production)
+.PARAMETER Port            host port the container publishes (default 5433)
+.PARAMETER Samples         number of paired snapshots (default 8)
+.PARAMETER IntervalSeconds pause between two snapshots (default 7)
+.PARAMETER PublicHost      name the base is reached through from outside; its resolved address is
+                           the site's box, and LAN seats reaching the base through it show that
+                           address (hairpin NAT): they are listed, not judged (default pg.myia.io)
+.PARAMETER FleetPrefix     application_name prefix of the fleet's sessions (default roo-state-manager:)
+.PARAMETER SelfTest        run the matcher on the snapshots of 2026-12-15, touch nothing
+
+.EXITCODES
+    0  every public address is attributed and no session of another role sits outside the fleet prefix
+    1  a public address is not attributed (not matched, ambiguous, or seen too little)
+    2  a client session under another role than unified_store carries no fleet prefix (role, address,
+       state and start time are listed)
+    3  the tool could not measure (psql failed through docker)
+
+.NOTES
+    psql runs as the fleet role over the container's local socket, like pg_lane_sweep.ps1; it only
+    reads pg_stat_activity. Sessions of the fleet role without application_name are a NOTE, not a
+    failure: measured 2026-12-15, short reads of roosync_dashboards over the gateway every ~20 s,
+    TLS on or off (the lane's own pg_dump and section 6 probe look the same).
+#>
+param(
+    [string]$Container       = 'postgres_production',
+    [int]   $Port            = 5433,
+    [int]   $Samples         = 8,
+    [int]   $IntervalSeconds = 7,
+    [string]$PublicHost      = 'pg.myia.io',
+    [string]$FleetPrefix     = 'roo-state-manager:',
+    [switch]$SelfTest
+)
+$ErrorActionPreference = 'SilentlyContinue'
+
+function Get-AddressClass {
+    param([string]$Address, [string[]]$SiteAddresses)
+    if ($SiteAddresses -contains $Address) { return 'site' }
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($Address, [ref]$ip)) { return 'inconnue' }
+    if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+    if ([System.Net.IPAddress]::IsLoopback($ip)) { return 'loopback' }
+    $b = $ip.GetAddressBytes()
+    if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        if ($b[0] -eq 10) { return 'privee' }
+        if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return 'privee' }
+        if ($b[0] -eq 192 -and $b[1] -eq 168) { return 'privee' }
+        if ($b[0] -eq 169 -and $b[1] -eq 254) { return 'privee' }
+        return 'publique'
+    }
+    if (($b[0] -band 0xFE) -eq 0xFC) { return 'privee' }                        # fc00::/7
+    if ($b[0] -eq 0xFE -and ($b[1] -band 0xC0) -eq 0x80) { return 'privee' }    # fe80::/10
+    return 'publique'
+}
+
+# Kind: 'measured' (one machine), 'ambiguous' (several), 'too-few' (less than 3 snapshots with a
+# connection), 'none'. Detail names the closest machine when there is no match.
+function Find-MachineForAddress {
+    param([int[]]$HostCounts, [hashtable]$MachineCounts)
+    $present = @()
+    for ($i = 0; $i -lt $HostCounts.Count; $i++) { if ($HostCounts[$i] -gt 0) { $present += $i } }
+    if ($present.Count -lt 3) {
+        return [pscustomobject]@{ Kind = 'too-few'; Machines = @(); Detail = "$($present.Count) snapshot(s) with a connection, 3 needed" }
+    }
+    $matched = @(); $matchedScore = @{}; $closest = ''; $closestNear = -1
+    $machines = @($MachineCounts.Keys | Sort-Object)
+    # The host reading precedes the server one by about a second: a session of seconds can appear
+    # in one only. A snapshot where the address holds connections and the machine holds none is a
+    # hole: one isolated hole is overlap (two with 6+ snapshots), two in a row are a different
+    # profile. A machine holding 2+ sessions while the address is gone counts against it too.
+    $allowedHoles = 1
+    if ($present.Count -ge 6) { $allowedHoles = 2 }
+    foreach ($m in $machines) {
+        $p = $MachineCounts[$m]
+        $near = 0; $nonHole = 0; $holes = 0; $run = 0; $maxRun = 0; $inRange = $true
+        foreach ($i in $present) {
+            if ($p[$i] -eq 0) { $holes++; $run++; if ($run -gt $maxRun) { $maxRun = $run }; continue }
+            $run = 0; $nonHole++
+            $d = [math]::Abs($HostCounts[$i] - $p[$i])
+            if ($d -le 1) { $near++ }
+            if ($d -gt 2) { $inRange = $false }
+        }
+        if ($near -gt $closestNear) { $closestNear = $near; $closest = $m }
+        if (-not $inRange) { continue }
+        if ($nonHole -lt 3) { continue }                        # never there long enough to judge
+        if (($near * 3) -lt ($nonHole * 2)) { continue }        # two thirds of the readings within 1
+        if ($holes -gt $allowedHoles -or $maxRun -ge 2) { continue }
+        $absentWhileThere = 0
+        for ($i = 0; $i -lt $p.Count; $i++) { if ($HostCounts[$i] -eq 0 -and $p[$i] -ge 2) { $absentWhileThere++ } }
+        if ($absentWhileThere -le 1) {
+            # Several machines can pass the tolerance (a quiet one resembles a busy one): keep the
+            # closest profile only. Distance over every snapshot, holes and absent-side included.
+            $score = 0
+            for ($i = 0; $i -lt $HostCounts.Count; $i++) { $score += [math]::Abs($HostCounts[$i] - $p[$i]) }
+            $matched += $m; $matchedScore[$m] = $score
+        }
+    }
+    if ($matched.Count -ge 1) {
+        $best = ($matched | ForEach-Object { $matchedScore[$_] } | Measure-Object -Minimum).Minimum
+        $top = @($matched | Where-Object { $matchedScore[$_] -eq $best } | Sort-Object)
+        if ($top.Count -eq 1) {
+            return [pscustomobject]@{ Kind = 'measured'; Machines = @($top[0]); Detail = '' }
+        }
+        return [pscustomobject]@{ Kind = 'ambiguous'; Machines = $top; Detail = 'plusieurs machines ont le meme profil' }
+    }
+    return [pscustomobject]@{ Kind = 'none'; Machines = @(); Detail = "plus proche : $closest ($closestNear/$($present.Count) instantanes a 1 pres)" }
+}
+
+# ---------------------------------------------------------------- self-test
+if ($SelfTest) {
+    # Paired snapshots read on production, 2026-12-15 07:26:44Z to 07:27:43Z.
+    $hostS = [ordered]@{
+        '127.0.0.1'       = @(19, 18, 18, 4, 3, 3, 6, 18)
+        '192.168.0.54'   = @(7, 0, 0, 0, 0, 6, 6, 6)
+        '90.65.170.144'  = @(26, 30, 30, 23, 16, 16, 13, 21)
+        '51.75.200.22'   = @(0, 4, 4, 4, 4, 0, 0, 0)
+        '37.187.180.135' = @(0, 0, 1, 1, 1, 1, 0, 1)
+    }
+    $pgS = [ordered]@{
+        'myia-ai-01'  = @(19, 18, 17, 3, 3, 3, 6, 18)
+        'myia-po-2023' = @(15, 14, 14, 5, 0, 1, 10, 10)
+        'myia-po-2024' = @(1, 4, 5, 7, 9, 6, 5, 3)
+        'myia-po-2025' = @(0, 0, 0, 9, 9, 9, 0, 0)
+        'myia-po-2026' = @(11, 11, 11, 3, 0, 0, 0, 8)
+        'myia-po-2028' = @(0, 0, 0, 0, 6, 6, 6, 6)
+        'myia-web1'    = @(0, 0, 1, 1, 1, 0, 0, 1)
+        'myia-web2'    = @(0, 4, 4, 4, 2, 0, 0, 0)
+    }
+    $site = @('90.65.170.144')
+    $pass = 0; $fail = 0
+    function Assert([bool]$Condition, [string]$Label) {
+        if ($Condition) { $script:pass++; Write-Output "  ok    $Label" }
+        else { $script:fail++; Write-Output "  FAIL  $Label" }
+    }
+    Write-Output '=== SELF-TEST pg_peer_map (snapshots of 2026-12-15) ==='
+    $r = Find-MachineForAddress $hostS['51.75.200.22'] $pgS
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-web2') '51.75.200.22 = myia-web2 (measured)'
+    $r = Find-MachineForAddress $hostS['37.187.180.135'] $pgS
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-web1') '37.187.180.135 = myia-web1 (measured)'
+    $r = Find-MachineForAddress $hostS['127.0.0.1'] $pgS
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-ai-01') '127.0.0.1 = myia-ai-01 (measured)'
+    $r = Find-MachineForAddress $hostS['90.65.170.144'] $pgS
+    Assert ($r.Kind -eq 'none') 'the box address matches no single machine (several seats behind it)'
+    $r = Find-MachineForAddress $hostS['192.168.0.54'] $pgS
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-po-2028') '192.168.0.54 = myia-po-2028 (same 6,6,6 profile, one hole)'
+    # Second live run (07:55-07:56Z): 92.184.113.10 = [2,1,6,5,5,5,0,0], po-2027 = [2,0,5,5,5,0,0,0]:
+    # one hole (snapshot 2) and one snapshot where the pool closed between the readings (6).
+    $pgU = @{ 'myia-po-2027' = @(2, 0, 5, 5, 5, 0, 0, 0); 'myia-po-2023' = @(15, 14, 14, 5, 0, 1, 10, 10) }
+    $r = Find-MachineForAddress @(2, 1, 6, 5, 5, 5, 0, 0) $pgU
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-po-2027') '92.184.113.10 = myia-po-2027 (one hole, one pool closed between readings)'
+    $r = Find-MachineForAddress @(3, 3, 3, 0, 0, 0, 0, 0) $pgU
+    Assert ($r.Kind -eq 'none') 'a stranger with a flat profile does not match po-2027'
+    $r = Find-MachineForAddress @(0, 1, 0, 0, 0, 0, 0, 0) $pgS
+    Assert ($r.Kind -eq 'too-few') 'one snapshot with one connection concludes nothing'
+    $r = Find-MachineForAddress @(0, 4, 0, 0, 0, 0, 0, 0) $pgS
+    Assert ($r.Kind -eq 'too-few') 'two snapshots conclude nothing'
+    $r = Find-MachineForAddress @(0, 12, 12, 12, 0, 0, 0, 0) $pgS
+    Assert ($r.Kind -eq 'none') '12,12,12 matches no machine (web2 is 4,4,4,2: 8 apart)'
+    $r = Find-MachineForAddress @(1, 1, 1, 1, 1, 1, 0, 0) $pgS
+    Assert ($r.Kind -eq 'none') 'a stranger holding a steady connection does not match (two holes in a row)'
+    # Live run of 08:01-08:02Z: host 51.75.200.22 = [4,2,0,2,2,2,3,2] matched web2 exactly and web1
+    # (2,1,0,1,1,1,1,0) under the tolerance (diffs of 2): the closest profile decides.
+    $pgL = @{ 'myia-web1' = @(2, 1, 0, 1, 1, 1, 1, 0); 'myia-web2' = @(4, 2, 0, 2, 2, 2, 3, 2) }
+    $r = Find-MachineForAddress @(4, 2, 0, 2, 2, 2, 3, 2) $pgL
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-web2') 'exact profile beats a loose match (live run 08:01Z)'
+    $pgT = @{}; foreach ($k in $pgS.Keys) { $pgT[$k] = $pgS[$k] }; $pgT['myia-web2-bis'] = @(0, 4, 4, 4, 2, 0, 0, 0)
+    $r = Find-MachineForAddress $hostS['51.75.200.22'] $pgT
+    Assert ($r.Kind -eq 'ambiguous' -and ($r.Machines -join ',') -eq 'myia-web2,myia-web2-bis') 'two machines with the same profile: ambiguous'
+    Assert ((Get-AddressClass '90.65.170.144' $site) -eq 'site') 'class: site address'
+    Assert ((Get-AddressClass '10.1.2.3' $site) -eq 'privee') 'class: 10/8 private'
+    Assert ((Get-AddressClass '172.16.5.6' $site) -eq 'privee') 'class: 172.16/12 private'
+    Assert ((Get-AddressClass '172.32.0.1' $site) -eq 'publique') 'class: 172.32 public'
+    Assert ((Get-AddressClass '192.168.1.12' $site) -eq 'privee') 'class: 192.168/16 private'
+    Assert ((Get-AddressClass '::1' $site) -eq 'loopback') 'class: ::1 loopback'
+    Assert ((Get-AddressClass 'fe80::1' $site) -eq 'privee') 'class: fe80:: link-local'
+    Assert ((Get-AddressClass 'fd00::1' $site) -eq 'privee') 'class: fd00:: unique-local'
+    Assert ((Get-AddressClass '2001:db8::1' $site) -eq 'publique') 'class: global IPv6 public'
+    Assert ((Get-AddressClass '::ffff:192.168.0.54' $site) -eq 'privee') 'class: IPv4-mapped IPv6 private'
+    Assert ((Get-AddressClass '51.75.200.22' $site) -eq 'publique') 'class: public IPv4'
+    Write-Output "self-test: $pass pass, $fail fail"
+    if ($fail -gt 0) { exit 1 }
+    exit 0
+}
+
+# ---------------------------------------------------------------- live run
+$site = @()
+if ($PublicHost) {
+    try {
+        $site = @([System.Net.Dns]::GetHostAddresses($PublicHost) | ForEach-Object { $_.IPAddressToString })
+    } catch {
+        Write-Output "WARN: $PublicHost not resolved: the box's hairpin address will read as a stranger"
+    }
+}
+$prefixSql = $FleetPrefix.Replace("'", "''")
+$sql = @"
+SELECT split_part(application_name, ':', 3) AS k, count(*) AS n FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND application_name LIKE '$prefixSql%' GROUP BY 1
+UNION ALL
+SELECT '*outside-name*', count(*) FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename = 'unified_store'
+UNION ALL
+SELECT '*outside-role*', count(*) FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
+ORDER BY 1
+"@
+
+$hostSnapshots = @{}      # address -> int[]
+$fleetSnapshots = @{}     # machine -> int[]
+$outsideNameSeen = 0; $outsideRoleSeen = 0
+Write-Output "=== 1. INSTANTANES APPARIES (port hôte $Port ‖ sessions par siège, cote serveur) ==="
+for ($s = 0; $s -lt $Samples; $s++) {
+    $h = @{}
+    foreach ($c in (Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction SilentlyContinue)) {
+        $h[$c.RemoteAddress] = 1 + [int]$h[$c.RemoteAddress]
+    }
+    $raw = docker exec $Container psql -U unified_store -d unified_store -t -A -F '|' -c $sql 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Output "ERROR: psql failed through docker (exit $LASTEXITCODE): $($raw -join ' ')"
+        exit 3
+    }
+    $g = @{}; $outsideName = 0; $outsideRole = 0
+    foreach ($line in $raw) {
+        $t = "$line".Trim()
+        if ($t -notmatch '^([^|]+)\|(\d+)$') { continue }
+        switch ($Matches[1]) {
+            '*outside-name*' { $outsideName = [int]$Matches[2] }
+            '*outside-role*' { $outsideRole = [int]$Matches[2] }
+            default          { $g[$Matches[1]] = [int]$Matches[2] }
+        }
+    }
+    $stamp = [DateTimeOffset]::UtcNow.ToString('HH:mm:ss')
+    $hostLine = ($h.Keys | Sort-Object | ForEach-Object { "$_=$($h[$_])" }) -join '  '
+    $fleetLine = ($g.Keys | Sort-Object | ForEach-Object { "$_=$($g[$_])" }) -join '  '
+    $hostSum = 0; foreach ($v in $h.Values) { $hostSum += $v }
+    $fleetSum = 0; foreach ($v in $g.Values) { $fleetSum += $v }
+    Write-Output ('{0}  hote    {1}   [{2}]' -f $stamp, $hostLine, $hostSum)
+    Write-Output ('          serveur {0}   [{1}]  hors-nom={2} hors-role={3}' -f $fleetLine, $fleetSum, $outsideName, $outsideRole)
+    $allHost = @(@($hostSnapshots.Keys) + @($h.Keys) | Sort-Object -Unique)
+    foreach ($a in $allHost) {
+        if (-not $hostSnapshots.ContainsKey($a)) { $hostSnapshots[$a] = @() }
+        while (@($hostSnapshots[$a]).Count -lt $s) { $hostSnapshots[$a] = @($hostSnapshots[$a]) + 0 }
+        $v = 0; if ($h.ContainsKey($a)) { $v = [int]$h[$a] }
+        $hostSnapshots[$a] = @($hostSnapshots[$a]) + $v
+    }
+    $allFleet = @(@($fleetSnapshots.Keys) + @($g.Keys) | Sort-Object -Unique)
+    foreach ($m in $allFleet) {
+        if (-not $fleetSnapshots.ContainsKey($m)) { $fleetSnapshots[$m] = @() }
+        while (@($fleetSnapshots[$m]).Count -lt $s) { $fleetSnapshots[$m] = @($fleetSnapshots[$m]) + 0 }
+        $v = 0; if ($g.ContainsKey($m)) { $v = [int]$g[$m] }
+        $fleetSnapshots[$m] = @($fleetSnapshots[$m]) + $v
+    }
+    if ($outsideName -gt $outsideNameSeen) { $outsideNameSeen = $outsideName }
+    if ($outsideRole -gt $outsideRoleSeen) { $outsideRoleSeen = $outsideRole }
+    if ($s -lt ($Samples - 1)) { Start-Sleep -Seconds $IntervalSeconds }
+}
+
+Write-Output '=== 2. ADRESSES DES PAIRS ==='
+if ($site.Count -gt 0) { Write-Output "adresse du site ($PublicHost) : $($site -join ', ') — les sieges du reseau local arrivent avec elle (NAT miroir de la box)" }
+$unattributed = 0
+foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
+    $class = Get-AddressClass $a $site
+    $vector = $hostSnapshots[$a] -join ','
+    if ($class -ne 'publique') {
+        $label = @{ site = 'site (non jugee)'; loopback = 'loopback (non jugee)'; privee = 'privee (non jugee)'; inconnue = 'INCONNUE' }[$class]
+        Write-Output ('{0,-18} {1,-22} [{2}]' -f $a, $label, $vector)
+        if ($class -eq 'inconnue') { $unattributed++ }
+        continue
+    }
+    $r = Find-MachineForAddress $hostSnapshots[$a] $fleetSnapshots
+    switch ($r.Kind) {
+        'measured'  { $verdict = "attribuee (mesure) = $($r.Machines[0])" }
+        'ambiguous' { $verdict = "AMBIGUE = $($r.Machines -join ' / ')" }
+        'too-few'   { $verdict = "NON ATTRIBUEE (vue trop peu : $($r.Detail))" }
+        default     { $verdict = "NON ATTRIBUEE ($($r.Detail))" }
+    }
+    if ($r.Kind -ne 'measured') { $unattributed++ }
+    Write-Output ('{0,-18} publique               {1}   [{2}]' -f $a, $verdict, $vector)
+}
+
+Write-Output '=== 3. SESSIONS SANS PREFIXE FLOTTE ==='
+if ($outsideRoleSeen -gt 0) {
+    Write-Output "HORS ROLE : $outsideRoleSeen session(s) d'un autre role que unified_store, sans prefixe — details :"
+    $detailSql = @"
+SELECT usename||' | '||coalesce(host(client_addr),'local')||' | '||coalesce(state,'?')||' | '||to_char(backend_start AT TIME ZONE 'UTC','HH24:MI:SS')||'Z'
+  FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
+ ORDER BY backend_start
+"@
+    docker exec $Container psql -U unified_store -d unified_store -t -A -c $detailSql 2>&1 | ForEach-Object { '  ' + "$_".Trim() }
+} else {
+    Write-Output 'aucune session d''un autre role sans prefixe'
+}
+if ($outsideNameSeen -gt 0) {
+    Write-Output "hors nom : $outsideNameSeen session(s) au plus du role unified_store sans application_name (mesure 15/12 : lectures roosync_dashboards de courte duree via la passerelle — note, pas une alerte)"
+} else {
+    Write-Output 'hors nom : aucune'
+}
+
+Write-Output '=== 4. VERDICT ==='
+if ($outsideRoleSeen -gt 0) {
+    Write-Output "exit 2 : $outsideRoleSeen session(s) client d'un autre role que unified_store sans prefixe '$FleetPrefix' (voir 3)"
+    exit 2
+}
+if ($unattributed -gt 0) {
+    Write-Output "exit 1 : $unattributed adresse(s) publique(s) non attribuee(s) (voir 2) — relancer avec -Samples 14 avant de conclure"
+    exit 1
+}
+Write-Output 'exit 0 : toute adresse publique est attribuee, aucune session etrangere par le role'
+exit 0

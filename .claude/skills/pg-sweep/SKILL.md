@@ -32,6 +32,29 @@ Lecture outillée (depuis le 13/12) : `python -I myia_postgres\scripts\monitorin
 - **Depuis le 13/12 07:27Z, `log_lock_waits` et `track_io_timing` sont à `on` en production** (rechargement seul ; retour arrière = deux `ALTER SYSTEM RESET` ; dossier et premières lectures : `myia_postgres/docs/observability-settings.md`). Lire ainsi : (1) une annulation **sans** ligne `still waiting for` aux mêmes minutes n'est pas une attente de verrou — mesuré 13/12 : les 4 annulations de 15:00Z sont le `census` d'un client d'ai-01 (`[archive-pg] tagged census timed out`), borné à 2,5 s par le pool d'archives du client lui-même ; (2) une ligne `still waiting for` nomme le détenteur, la file et l'instruction — mesuré 13/12 10:07:54Z : 5 sessions en attente de 3,2 s sur `INSERT INTO roosync_dashboard_locks … ON CONFLICT DO NOTHING`, sans annulation ni interblocage ; (3) `pg_stat_io`, ligne `client backend` / `relation` / `normal` : temps de lecture cumulé depuis la mise en service, rapporté aux lectures du même intervalle (mesuré 13/12 : ≈ 0,3 ms par bloc) — le disque n'est pas en cause quand ce chiffre reste faible. **Non mesuré** : les temps d'écriture WAL (`track_wal_io_timing` à `off`) et les instructions qui débordent sur fichiers temporaires (`log_temp_files` à `-1`) — deux réglages de plus, à répéter sur conteneur jetable et à annoncer avant tout geste.
 - **Ne pas confondre** avec un processus serveur tué (`server process … was terminated by signal`, `reinitializing`) : ça, c'est une coupure de sessions, à lire au §1b.
 
+## 1d. Qui se connecte au port publié — instants appariés hôte ‖ serveur (`pg_peer_map.ps1`)
+
+Le serveur ne voit qu'une adresse pour toutes les sessions (`172.17.0.1`, passerelle Docker) et `log_connections` est à `off` : le journal serveur ne sait pas dire d'où vient une session, pas même un mot de passe refusé. L'hôte, lui, voit l'adresse réelle de chaque connexion sur le port publié. Depuis le 15/12 :
+
+```powershell
+pwsh -NoProfile -File D:\postgres\myia_postgres\scripts\monitoring\pg_peer_map.ps1
+```
+
+Lecture seule (~1 min : 8 instantanés à 7 s d'écart, `-Samples`/`-IntervalSeconds` pour changer). Chaque instantané lit `Get-NetTCPConnection -LocalPort 5433 -State Established` (comptes par adresse distante) et `pg_stat_activity` côté serveur (sessions par siège, lues dans `application_name` = `roo-state-manager:reader|writer:<machine>:build-<id>`, 3ᵉ champ). Une adresse publique est **attribuée par mesure** quand un siège — et un seul — tient à peu près le même nombre de sessions à chaque instantané où l'adresse en tient une (écart ≤ 2, 3 instantanés avec connexion au minimum ; un trou isolé toléré, deux consécutifs disqualifient ; plusieurs sièges qui passent la tolérance → le plus proche décide, égalité = ambiguë). Les échecs d'authentification, eux, ne sont pas attribuables côté serveur : ni `application_name` ni adresse source.
+
+Sorties attendues : §1 instantanés appariés avec `hors-nom=` et `hors-role=` · §2 tableau des adresses (`loopback`, `privee`, `site` = adresse résolue de `pg.myia.io`, les sièges du réseau local arrivent avec elle par NAT miroir — listées, non jugées ; `publique` jugées) · §3 sessions sans préfixe flotte · §4 verdict.
+
+| Exit | Sens | Action |
+|---|---|---|
+| `0` | toute adresse publique est attribuée, aucune session d'un autre rôle sans préfixe | rien |
+| `1` | une adresse publique n'est pas attribuée (non appariée, ambiguë, ou vue trop peu) | `[WARN]` sur `workspace` : l'adresse, son vecteur, le verdict ; relancer `-Samples 14` ; si elle reste étrangère, la signaler (adresse + heures, c'est tout — rien n'est identifiable côté serveur) |
+| `2` | une session client d'un **autre rôle que `unified_store`** porte une `application_name` sans le préfixe flotte | `[ERROR]` : §3 liste rôle, adresse, état, heure de début ; vérifier à la main (l'outillage #5072) — pas un geste de coupure |
+| `3` | l'outil n'a pas pu mesurer (`psql` par docker en échec) | lire la cause, ne pas conclure |
+
+- **`hors-nom` n'est pas une alerte** : sessions du rôle `unified_store` sans `application_name` — mesuré 15/12 : lectures courtes de `roosync_dashboards` via la passerelle toutes les ~20 s, TLS on ou off (le `pg_dump` de la lane et la sonde du §6 se ressemblent). C'est une note.
+- **Mesures du 15/12 (8 instantanés, 07:26 → 08:02Z, trois passages)** : `127.0.0.1` = ai-01 · `51.75.200.22` = myia-web2 · `37.187.180.135` = myia-web1 · `92.184.113.10` = myia-po-2027 · `192.168.0.54` = myia-po-2028 (un passage) · `90.65.170.144` (adresse du site, NAT miroir) et `192.168.0.*` = sièges du réseau local, non jugés. **Les adresses changent (itinérance, IP publique dynamique) : re-mesurer, ne pas recopier ce tableau.**
+- `-SelfTest` : rejoue l'appariement sur les instantanés du 15/12, sans rien toucher (24 contrôles ; échoue en code 1 si le matcheur dérive).
+
 ## 2. Jugement (seuils)
 
 | Sonde | OK | WARN | ERROR |
@@ -53,6 +76,7 @@ Lecture outillée (depuis le 13/12) : `python -I myia_postgres\scripts\monitorin
 | §6 `host-published` — handshake PostgreSQL réel via la règle de publication Docker | PG OK | — | PG FAIL alors que le conteneur est Up → **règle NAT perdue** (voir §4) |
 | §6 `public` — handshake réel via `pg.myia.io:5432` | PG OK | PG FAIL mais `host-published` OK (NAT de la box) | — |
 | §6 `PG OK (access list)` — le serveur **répond** et refuse le compte partagé *avant* le mot de passe | **attendu après le geste 8** de l'étape 2 (#5072) : le compte partagé est hors de la liste d'accès du plafond. Ce n'est PAS une panne. | — | un refus **alors que le compte partagé est encore sur la liste** = les sièges sont coupés → `[ERROR]`, ne pas redémarrer sur ce seul motif : mesurer d'abord |
+| §1d `pg_peer_map.ps1` — adresse publique non attribuée / session hors rôle | exit 0 | exit 1 (adresse publique non attribuée → `[WARN]` workspace) | exit 2 (session d'un autre rôle que `unified_store` sans préfixe flotte → `[ERROR]`) |
 
 **Un conteneur vivant n'est pas un port vivant.** Un `wsl --shutdown` sur l'hôte (MAJ NVIDIA, compaction VHDX, reboot) fait tomber les règles NAT Docker — rapporté par Maintenance#434, et cohérent avec mes mesures du 28/11 : le conteneur reste « Up (healthy) », PostgreSQL est prêt, et les clients sont en `pg-unavailable` (02:03:45Z → 02:17:40Z, ~14 min sur toute la flotte). Le TCP-connect seul ne le voit pas : juger sur §6.
 
