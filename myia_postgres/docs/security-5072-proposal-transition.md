@@ -14,7 +14,7 @@ SUPPOSÉ = non vérifié, dit comme tel ; À VÉRIFIER = ce qui doit être mesur
 
 ---
 
-## 1. Où l'on en est (mesuré le 15/12 ~21:05Z, lecture seule)
+## 1. Où l'on en est (mesuré le 15/12 ~20:05Z, lecture seule)
 
 | Élément | État |
 | --- | --- |
@@ -152,6 +152,6 @@ siège avant d'être répétée huit fois, et le pilote sert de preuve au plafon
   les 8 gestes, les deux ordres, revues, retour arrière, commandes mot pour mot.
 - `myia_postgres/docs/security-option-c-dryrun.md` — essai à blanc du 05/12 (43/43 sur 43).
 - Les mesures citées (sessions en clair, tentatives de noms de rôle, adresses masquées) sont datées
-  dans les documents ci-dessus ; l'état « où l'on en est » est relu le 15/12 ~21:05Z (lectures seules :
+  dans les documents ci-dessus ; l'état « où l'on en est » est relu le 15/12 ~20:05Z (lectures seules :
   `apply-5072-step1-production.sh status`, `apply-5072-step2-hba.sh --check`).
 - Relais du mainteneur : message `ai01-c0357-relay-myia-ai-01-postgres` (15/12 18:21Z, RAPPORTÉ).
