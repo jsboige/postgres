@@ -1,6 +1,8 @@
 # #5072 — (c) rôles dédiés par siège, puis (b) réseau privé
 
-Suite de [`security-5072-step1.md`](security-5072-step1.md). Décision du user du 2026-12-06 : **(c) d'abord** —
+Suite de [`security-5072-step1.md`](security-5072-step1.md). **Ordre acté le 15/12** (réponse du mainteneur, relevé c0357) :
+**(c) puis (a) puis (b)**, avec propale de transition : [`security-5072-proposal-transition.md`](security-5072-proposal-transition.md).
+Décision du user du 2026-12-06 : **(c) d'abord** —
 chaque siège utilise un identifiant dédié, nominatif, à privilèges minimaux, pas de compte partagé, pas de
 superutilisateur pour les lanes ; **ensuite (b)** — l'accès se restreint au réseau privé.
 
