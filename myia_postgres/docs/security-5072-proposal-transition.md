@@ -122,8 +122,9 @@ siège avant d'être répétée huit fois, et le pilote sert de preuve au plafon
     sondes de la surveillance (un port public fermé devient l'état attendu).
 - **La remarque du mainteneur sur RDP** : un réseau privé de flotte ne concerne pas que la base —
   il retirerait aussi RDP de l'exposition publique. **Cette lane ne touche pas à RDP** ; c'est un
-  chantier des lanes réseau / Maintenance / IISManagement. Elle le signale au coordinateur pour que
-  le choix du chemin privé soit instruit comme un sujet de flotte, pas comme un réglage de Postgres.
+  chantier des lanes réseau / Maintenance / IISManagement. La remarque est consignée ici et dans
+  l'entrée `ASK-USER` de la lane (registre `global`) pour que le choix du chemin privé soit instruit
+  comme un sujet de flotte, pas comme un réglage de Postgres.
 - **Ce qui ne change pas** : la base reste sur ai-01, un seul exemplaire, sans réplication (décision
   du 29/05) ; la sauvegarde quotidienne passe par le socket local, elle n'est pas concernée.
 
