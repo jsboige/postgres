@@ -13,14 +13,18 @@
     therefore let an address be matched to a machine. An address is ATTRIBUTED when, in every
     snapshot where it holds a connection, that machine holds about the same number of sessions
     (within 2, the two readings being a second apart), and the machine is not left with several
-    sessions while the address is gone (one snapshot of skew allowed). Three snapshots with a
-    connection are the minimum: below that, nothing is concluded. When several machines pass the
-    tolerance, the smallest distance over all snapshots decides; a tie is reported ambiguous.
-    Addresses change; re-measure, never copy the table below.
+    sessions while the address is gone (one snapshot of skew allowed). Skew is tolerated, never a
+    profile: one hole where the address holds connections and the machine none (two from six
+    snapshots with a connection on), and from six snapshots on one isolated reading more than 2
+    apart; two holes or two off readings in a row, or two off readings in all, are another
+    profile. Three snapshots with a connection are the minimum: below that, nothing is concluded.
+    When several machines pass the tolerance, the smallest distance over all snapshots decides; a
+    tie is reported ambiguous. Addresses change; re-measure, never copy the table below.
 
     Measured on production 2026-12-15 (three 8-snapshot runs, 07:26-08:02Z): 51.75.200.22 = web2,
     37.187.180.135 = web1, 127.0.0.1 = ai-01, 92.184.113.10 = po-2027, 192.168.0.54 = po-2028
-    (one run, same profile as 6,6,6 with one hole). Nothing is written anywhere.
+    (one run, same profile as 6,6,6 with one hole). 2026-12-16: 92.184.113.201 = po-2027 again
+    (18:54Z; its address changed twice in two days). Nothing is written anywhere.
 
 .PARAMETER Container       container name (default postgres_production)
 .PARAMETER Port            host port the container publishes (default 5433)
@@ -30,7 +34,7 @@
                            the site's box, and LAN seats reaching the base through it show that
                            address (hairpin NAT): they are listed, not judged (default pg.myia.io)
 .PARAMETER FleetPrefix     application_name prefix of the fleet's sessions (default roo-state-manager:)
-.PARAMETER SelfTest        run the matcher on the snapshots of 2026-12-15, touch nothing
+.PARAMETER SelfTest        run the matcher on the snapshots of 2026-12-15 and 2026-12-16, touch nothing
 
 .EXITCODES
     0  every public address is attributed and no session of another role sits outside the fleet prefix
@@ -88,26 +92,32 @@ function Find-MachineForAddress {
     $matched = @(); $matchedScore = @{}; $closest = ''; $closestNear = -1
     $machines = @($MachineCounts.Keys | Sort-Object)
     # The host reading precedes the server one by about a second: a session of seconds can appear
-    # in one only. A snapshot where the address holds connections and the machine holds none is a
-    # hole: one isolated hole is overlap (two with 6+ snapshots), two in a row are a different
-    # profile. A machine holding 2+ sessions while the address is gone counts against it too.
-    $allowedHoles = 1
-    if ($present.Count -ge 6) { $allowedHoles = 2 }
+    # in one only, and a pool can close between the two readings. A snapshot where the address
+    # holds connections and the machine holds none is a hole: one isolated hole is overlap (two
+    # with 6+ snapshots), two in a row are a different profile. A reading more than 2 apart is an
+    # off reading: from 6 snapshots with a connection on, one isolated is overlap too (measured
+    # 2026-12-16 18:54Z: po-2027, 13 of 16 readings within 1, one at 6); two in a row, or two in
+    # all, are a different profile. A machine holding 2+ sessions while the address is gone counts
+    # against it as well.
+    $allowedHoles = 1; $allowedOff = 0
+    if ($present.Count -ge 6) { $allowedHoles = 2; $allowedOff = 1 }
+    $offBy = @{}; $holesBy = @{}
     foreach ($m in $machines) {
         $p = $MachineCounts[$m]
-        $near = 0; $nonHole = 0; $holes = 0; $run = 0; $maxRun = 0; $inRange = $true
+        $near = 0; $nonHole = 0; $holes = 0; $run = 0; $maxRun = 0; $off = 0; $offRun = 0; $maxOffRun = 0
         foreach ($i in $present) {
-            if ($p[$i] -eq 0) { $holes++; $run++; if ($run -gt $maxRun) { $maxRun = $run }; continue }
-            $run = 0; $nonHole++
+            if ($p[$i] -eq 0) { $holes++; $run++; if ($run -gt $maxRun) { $maxRun = $run }; $offRun = 0; continue }
+            $run = 0; $offRun = 0; $nonHole++
             $d = [math]::Abs($HostCounts[$i] - $p[$i])
             if ($d -le 1) { $near++ }
-            if ($d -gt 2) { $inRange = $false }
+            if ($d -gt 2) { $off++; $offRun++; if ($offRun -gt $maxOffRun) { $maxOffRun = $offRun } }
         }
+        $offBy[$m] = $off; $holesBy[$m] = $holes
         if ($near -gt $closestNear) { $closestNear = $near; $closest = $m }
-        if (-not $inRange) { continue }
         if ($nonHole -lt 3) { continue }                        # never there long enough to judge
         if (($near * 3) -lt ($nonHole * 2)) { continue }        # two thirds of the readings within 1
         if ($holes -gt $allowedHoles -or $maxRun -ge 2) { continue }
+        if ($off -gt $allowedOff -or $maxOffRun -ge 2) { continue }
         $absentWhileThere = 0
         for ($i = 0; $i -lt $p.Count; $i++) { if ($HostCounts[$i] -eq 0 -and $p[$i] -ge 2) { $absentWhileThere++ } }
         if ($absentWhileThere -le 1) {
@@ -126,7 +136,7 @@ function Find-MachineForAddress {
         }
         return [pscustomobject]@{ Kind = 'ambiguous'; Machines = $top; Detail = 'plusieurs machines ont le meme profil' }
     }
-    return [pscustomobject]@{ Kind = 'none'; Machines = @(); Detail = "plus proche : $closest ($closestNear/$($present.Count) instantanes a 1 pres)" }
+    return [pscustomobject]@{ Kind = 'none'; Machines = @(); Detail = "plus proche : $closest ($closestNear/$($present.Count) instantanes a 1 pres ; $($offBy[$closest]) a plus de 2, $($holesBy[$closest]) trou(s))" }
 }
 
 # ---------------------------------------------------------------- self-test
@@ -186,6 +196,23 @@ if ($SelfTest) {
     $pgL = @{ 'myia-web1' = @(2, 1, 0, 1, 1, 1, 1, 0); 'myia-web2' = @(4, 2, 0, 2, 2, 2, 3, 2) }
     $r = Find-MachineForAddress @(4, 2, 0, 2, 2, 2, 3, 2) $pgL
     Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-web2') 'exact profile beats a loose match (live run 08:01Z)'
+    # Live run of 2026-12-16 18:54Z (14 snapshots): 92.184.113.201, the third address of po-2027
+    # in two days, read [0,0,6,6,8,8,2,0,0,6,6,6,0,0] against po-2027 [0,0,6,7,8,2,0,2,0,6,6,6,0,0]:
+    # of 8 readings with a connection, 6 within 1, one hole, one 6 apart (the pool closed between
+    # the host and the server readings). The first rule (any reading beyond 2 disqualifies) had
+    # returned exit 1 twice that evening; one isolated off reading is overlap, not another profile.
+    $pgV = @{ 'myia-po-2027' = @(0,0,6,7,8,2,0,2,0,6,6,6,0,0); 'myia-po-2026' = @(0,0,8,9,9,9,0,0,0,10,10,10,2,0) }
+    $r = Find-MachineForAddress @(0,0,6,6,8,8,2,0,0,6,6,6,0,0) $pgV
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-po-2027') '92.184.113.201 = myia-po-2027 (live run 18:54Z: one hole, one reading 6 apart)'
+    $pgW = @{ 'myia-po-2027' = @(6,6,6,6,6,6,6,6) }
+    $r = Find-MachineForAddress @(6,9,6,6,6,6,6,6) $pgW
+    Assert ($r.Kind -eq 'measured' -and $r.Machines[0] -eq 'myia-po-2027') 'one isolated reading 3 apart is tolerated from 6 snapshots on'
+    $r = Find-MachineForAddress @(6,9,9,6,6,6,6,6) $pgW
+    Assert ($r.Kind -eq 'none') 'two readings 3 apart in a row disqualify'
+    $r = Find-MachineForAddress @(6,9,6,6,6,9,6,6) $pgW
+    Assert ($r.Kind -eq 'none') 'two isolated readings 3 apart disqualify'
+    $r = Find-MachineForAddress @(6,9,6,6) @{ 'myia-po-2027' = @(6,6,6,6) }
+    Assert ($r.Kind -eq 'none') 'below 6 snapshots, one reading 3 apart still disqualifies'
     $pgT = @{}; foreach ($k in $pgS.Keys) { $pgT[$k] = $pgS[$k] }; $pgT['myia-web2-bis'] = @(0, 4, 4, 4, 2, 0, 0, 0)
     $r = Find-MachineForAddress $hostS['51.75.200.22'] $pgT
     Assert ($r.Kind -eq 'ambiguous' -and ($r.Machines -join ',') -eq 'myia-web2,myia-web2-bis') 'two machines with the same profile: ambiguous'
