@@ -21,10 +21,15 @@
     When several machines pass the tolerance, the smallest distance over all snapshots decides; a
     tie is reported ambiguous. Seats can hold the same count in every snapshot (2026-12-19: web1
     and web2 at 2, then 3, then 0): each of their addresses passes for both seats. Such a group is
-    settled when it counts as many public addresses as seats and none of its seats is attributed
-    elsewhere: the addresses are the group's, one each, which is which not being known. A lone
-    address for several seats, one address more than seats, or a seat taken elsewhere keeps the
-    ambiguity. Addresses change; re-measure, never copy the table below.
+    settled when it counts as many public addresses as seats that are free, a seat being taken
+    when another public address is measured as its own: one address left for one seat is that
+    seat's (18:59Z: 51.75.200.22 tied between web1 and web2, 37.187.180.135 read web1's), several
+    addresses for as many seats are the group's, which is which not being known. A lone address for
+    several free seats, or one address more than free seats, keeps the ambiguity. Section 2 also
+    prints, for every measured address, how many connections it holds above its seat's sessions
+    (host reading minus server reading): two or more snapshots beyond 2 are connections that stay
+    established without becoming sessions, a note in section 4, not an exit code. Addresses
+    change; re-measure, never copy the table below.
 
     Measured on production 2026-12-15 (three 8-snapshot runs, 07:26-08:02Z): 51.75.200.22 = web2,
     37.187.180.135 = web1, 127.0.0.1 = ai-01, 92.184.113.10 = po-2027, 192.168.0.54 = po-2028
@@ -45,7 +50,7 @@
     0  every public address is attributed (to one seat, or to a group of seats with the same count)
        and no session of another role sits outside the fleet prefix
     1  a public address is not attributed (not matched, ambiguous: a lone address for several
-       seats, more addresses than seats, or a seat taken elsewhere; or seen too little)
+       seats, more addresses than free seats; or seen too little)
     2  a client session under another role than unified_store carries no fleet prefix (role, address,
        state and start time are listed)
     3  the tool could not measure (psql failed through docker)
@@ -146,12 +151,37 @@ function Find-MachineForAddress {
     return [pscustomobject]@{ Kind = 'none'; Machines = @(); Detail = "plus proche : $closest ($closestNear/$($present.Count) instantanes a 1 pres ; $($offBy[$closest]) a plus de 2, $($holesBy[$closest]) trou(s))" }
 }
 
+# Connections an address holds above the sessions of its seat, snapshot by snapshot (host reading
+# minus server reading). A session opening reads +1 or +2 for one snapshot. More than 2, and more
+# so several snapshots in a row, are connections that stay established without becoming sessions
+# (measured 2026-12-19 07:00Z: 92.184.113.152 held on average 2.2 more connections than po-2027
+# had sessions, 6 at most, on a saturated link, while the server log counted hundreds of TLS
+# handshakes cut). A reading, not a verdict: which side cuts the handshake is not known here.
+function Get-HostExcess {
+    param([int[]]$HostCounts, [int[]]$SeatCounts)
+    $over = 0; $max = 0; $run = 0; $maxRun = 0; $sum = 0; $n = 0
+    for ($i = 0; $i -lt $HostCounts.Count; $i++) {
+        $e = $HostCounts[$i]
+        if ($i -lt $SeatCounts.Count) { $e = $HostCounts[$i] - $SeatCounts[$i] }
+        if ($HostCounts[$i] -gt 0) { $sum += $e; $n++ }
+        if ($e -gt $max) { $max = $e }
+        if ($e -gt 2) { $over++; $run++; if ($run -gt $maxRun) { $maxRun = $run } } else { $run = 0 }
+    }
+    $mean = 0
+    if ($n -gt 0) { $mean = [math]::Round($sum / $n, 1) }
+    return [pscustomobject]@{ Over = $over; Max = $max; MaxRun = $maxRun; Mean = $mean; N = $n }
+}
+
 # Seats holding the same count in every snapshot make each of their addresses pass for both, so
 # address by address they read ambiguous (measured 2026-12-19 07:00Z: web1 and web2, exit 1 twice).
-# The group is settled when it counts as many public addresses as seats and none of its seats is
-# attributed to another address: the addresses are the group's, one each. One address more than
-# seats means a stranger may be there; a seat taken elsewhere means the same; a lone address for
-# several seats cannot be told from a stranger imitating the count. Returns address -> $true.
+# The group is settled when it counts as many public addresses as seats that are free, a seat being
+# taken when another public address is measured as its own: the addresses are the group's, one
+# each. One address more than free seats means a stranger may be there; a lone address for several
+# free seats cannot be told from a stranger imitating the count. A seat taken elsewhere leaves one
+# address for one seat, which is that seat's (measured 2026-12-19 18:59Z: web1 and web2 at 2
+# sessions each, each absent from one snapshot where 51.75.200.22 held 2, so the address tied
+# between both and the run returned exit 1; 37.187.180.135 was measured as web1's own).
+# Returns address -> the seats it can still be (non-empty when settled).
 function Resolve-AddressGroups {
     param([hashtable]$Verdicts)        # address -> Find-MachineForAddress result
     $groups = @{}                      # seats (sorted, comma-joined) -> addresses
@@ -164,15 +194,17 @@ function Resolve-AddressGroups {
     }
     $settled = @{}
     foreach ($k in $groups.Keys) {
-        $seats = @($k -split ',')
-        $taken = 0
-        foreach ($a in $Verdicts.Keys) {
-            $r = $Verdicts[$a]
-            $shared = @(@($r.Machines) | Where-Object { $seats -contains $_ })
-            if ($r.Kind -eq 'measured' -and $shared.Count -gt 0) { $taken++ }
+        $free = @()
+        foreach ($m in @($k -split ',')) {
+            $taken = $false
+            foreach ($a in $Verdicts.Keys) {
+                $r = $Verdicts[$a]
+                if ($r.Kind -eq 'measured' -and @($r.Machines).Count -eq 1 -and @($r.Machines)[0] -eq $m) { $taken = $true }
+            }
+            if (-not $taken) { $free += $m }
         }
-        if (@($groups[$k]).Count -eq $seats.Count -and $taken -eq 0) {
-            foreach ($a in $groups[$k]) { $settled[$a] = $true }
+        if ($free.Count -ge 1 -and @($groups[$k]).Count -eq $free.Count) {
+            foreach ($a in $groups[$k]) { $settled[$a] = $free }
         }
     }
     return $settled
@@ -290,6 +322,38 @@ if ($SelfTest) {
     $vx3 = @{ 'A' = $vx['37.187.180.135']; 'B' = $vx['51.75.200.22']; 'C' = [pscustomobject]@{ Kind = 'measured'; Machines = @('myia-web1'); Detail = '' } }
     $sx = Resolve-AddressGroups $vx3
     Assert ($sx.Count -eq 0) 'a seat of the group attributed elsewhere: a third address for two seats, the ambiguity stays'
+    # Live run of 2026-12-19 18:59-19:00Z (8 snapshots): web1 and web2 at 2 sessions each, each
+    # absent from one snapshot where 51.75.200.22 held 2, so the address tied between both (one
+    # hole each, same distance) and the run returned exit 1. 37.187.180.135 read exactly web1
+    # (3 snapshots at 2): web1 is taken, one address is left for one seat, web2's. The relaunch on
+    # 14 snapshots read both addresses as measured (web1's pool went to 3 sessions).
+    $pgY = [ordered]@{
+        'myia-ai-01'   = @(27,26,24,8,9,10,28,27)
+        'myia-po-2023' = @(7,5,4,4,2,5,5,8)
+        'myia-po-2024' = @(6,4,4,3,5,5,7,6)
+        'myia-po-2025' = @(2,0,0,9,9,11,11,2)
+        'myia-po-2026' = @(11,11,10,2,2,4,11,12)
+        'myia-po-2028' = @(2,1,4,4,6,7,5,2)
+        'myia-web1'    = @(0,0,0,0,2,2,2,0)
+        'myia-web2'    = @(0,0,0,2,2,2,0,0)
+    }
+    $vy = @{}
+    $vy['37.187.180.135'] = Find-MachineForAddress @(0,0,0,0,2,2,2,0) $pgY
+    $vy['51.75.200.22']   = Find-MachineForAddress @(0,0,0,2,2,2,2,0) $pgY
+    Assert ($vy['37.187.180.135'].Kind -eq 'measured' -and $vy['37.187.180.135'].Machines[0] -eq 'myia-web1') 'live run 18:59Z: 37.187.180.135 = myia-web1 (measured)'
+    Assert ($vy['51.75.200.22'].Kind -eq 'ambiguous' -and ($vy['51.75.200.22'].Machines -join ',') -eq 'myia-web1,myia-web2') 'live run 18:59Z: 51.75.200.22 ties between web1 and web2 (one hole each, same distance)'
+    $sy = Resolve-AddressGroups $vy
+    Assert ($sy.ContainsKey('51.75.200.22') -and ($sy['51.75.200.22'] -join ',') -eq 'myia-web2') 'one address for two seats, one of them measured on its own address: the address is the other seat''s'
+    $vy2 = @{} + $vy
+    $vy2['92.184.99.99'] = [pscustomobject]$vy['51.75.200.22']
+    $sy = Resolve-AddressGroups $vy2
+    Assert (-not $sy.ContainsKey('51.75.200.22') -and -not $sy.ContainsKey('92.184.99.99')) 'two tied addresses for two seats, one of them taken: a stranger may be there, the ambiguity stays'
+    $x = Get-HostExcess @(7,7,8,9,4,3,3,4,4,9,9,9,8,8) @(5,5,6,5,2,2,3,3,3,3,3,7,7,7)
+    Assert ($x.Over -eq 3 -and $x.Max -eq 6 -and $x.MaxRun -eq 2 -and $x.Mean -eq 2.2 -and $x.N -eq 14) 'excess: live run 07:00Z, 92.184.113.152 above po-2027 by 2.2 on average, 6 at most, 3 snapshots beyond 2'
+    $x = Get-HostExcess @(0,0,0,0,2,2,2,0) @(0,0,0,0,2,2,2,0)
+    Assert ($x.Over -eq 0 -and $x.Max -eq 0 -and $x.Mean -eq 0 -and $x.N -eq 3) 'excess: an address holding exactly its seat''s sessions reads 0'
+    $x = Get-HostExcess @(0,0,0,2,2,2,2,0) @(0,0,0,2,2,2,0,0)
+    Assert ($x.Over -eq 0 -and $x.Max -eq 2 -and $x.N -eq 4) 'excess: one pool closed between the readings reads 2 once, below the threshold'
     Assert ((Get-AddressClass '90.65.170.144' $site) -eq 'site') 'class: site address'
     Assert ((Get-AddressClass '10.1.2.3' $site) -eq 'privee') 'class: 10/8 private'
     Assert ((Get-AddressClass '172.16.5.6' $site) -eq 'privee') 'class: 172.16/12 private'
@@ -386,6 +450,7 @@ foreach ($a in $hostSnapshots.Keys) {
 }
 $settled = Resolve-AddressGroups $verdicts
 $unattributed = 0
+$excessNotes = @()
 foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
     $class = Get-AddressClass $a $site
     $vector = $hostSnapshots[$a] -join ','
@@ -397,9 +462,20 @@ foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
     }
     $r = $verdicts[$a]
     $attributed = ($r.Kind -eq 'measured')
+    $excessText = ''
+    if ($r.Kind -eq 'measured') {
+        $x = Get-HostExcess $hostSnapshots[$a] $fleetSnapshots[$r.Machines[0]]
+        $excessText = '   exces hote-serveur : ' + $x.Over + '/' + $x.N + ' a plus de 2, max ' + $x.Max + ', moyenne ' + $x.Mean
+        if ($x.Over -ge 2) { $excessNotes += "$a = $($r.Machines[0]) : $($x.Over)/$($x.N) instantanes a plus de 2, max $($x.Max), moyenne $($x.Mean)" }
+    }
     if ($r.Kind -eq 'ambiguous' -and $settled.ContainsKey($a)) {
         $attributed = $true
-        $verdict = "attribuee (mesure, ensemble) = $($r.Machines -join ' | ') — memes comptes, non departageables"
+        if (@($settled[$a]).Count -eq 1) {
+            $others = @($r.Machines | Where-Object { @($settled[$a]) -notcontains $_ })
+            $verdict = "attribuee (mesure, par elimination) = $(@($settled[$a])[0]) — $($others -join ' | ') mesuree sur une autre adresse"
+        } else {
+            $verdict = "attribuee (mesure, ensemble) = $($r.Machines -join ' | ') — memes comptes, non departageables"
+        }
     } else {
         switch ($r.Kind) {
             'measured'  { $verdict = "attribuee (mesure) = $($r.Machines[0])" }
@@ -409,7 +485,7 @@ foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
         }
     }
     if (-not $attributed) { $unattributed++ }
-    Write-Output ('{0,-18} publique               {1}   [{2}]' -f $a, $verdict, $vector)
+    Write-Output ('{0,-18} publique               {1}   [{2}]{3}' -f $a, $verdict, $vector, $excessText)
 }
 
 Write-Output '=== 3. SESSIONS SANS PREFIXE FLOTTE ==='
@@ -435,6 +511,9 @@ Write-Output '=== 4. VERDICT ==='
 if ($outsideRoleSeen -gt 0) {
     Write-Output "exit 2 : $outsideRoleSeen session(s) client d'un autre role que unified_store sans prefixe '$FleetPrefix' (voir 3)"
     exit 2
+}
+foreach ($note in $excessNotes) {
+    Write-Output "note : $note — des connexions etablies qui ne sont pas des sessions du siege ; a lire avec les could not accept SSL connection du journal serveur, memes minutes"
 }
 if ($unattributed -gt 0) {
     Write-Output "exit 1 : $unattributed adresse(s) publique(s) non attribuee(s) (voir 2) — relancer avec -Samples 14 avant de conclure"
