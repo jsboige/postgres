@@ -19,7 +19,12 @@
     apart; two holes or two off readings in a row, or two off readings in all, are another
     profile. Three snapshots with a connection are the minimum: below that, nothing is concluded.
     When several machines pass the tolerance, the smallest distance over all snapshots decides; a
-    tie is reported ambiguous. Addresses change; re-measure, never copy the table below.
+    tie is reported ambiguous. Seats can hold the same count in every snapshot (2026-12-19: web1
+    and web2 at 2, then 3, then 0): each of their addresses passes for both seats. Such a group is
+    settled when it counts as many public addresses as seats and none of its seats is attributed
+    elsewhere: the addresses are the group's, one each, which is which not being known. A lone
+    address for several seats, one address more than seats, or a seat taken elsewhere keeps the
+    ambiguity. Addresses change; re-measure, never copy the table below.
 
     Measured on production 2026-12-15 (three 8-snapshot runs, 07:26-08:02Z): 51.75.200.22 = web2,
     37.187.180.135 = web1, 127.0.0.1 = ai-01, 92.184.113.10 = po-2027, 192.168.0.54 = po-2028
@@ -37,8 +42,10 @@
 .PARAMETER SelfTest        run the matcher on the snapshots of 2026-12-15 and 2026-12-16, touch nothing
 
 .EXITCODES
-    0  every public address is attributed and no session of another role sits outside the fleet prefix
-    1  a public address is not attributed (not matched, ambiguous, or seen too little)
+    0  every public address is attributed (to one seat, or to a group of seats with the same count)
+       and no session of another role sits outside the fleet prefix
+    1  a public address is not attributed (not matched, ambiguous: a lone address for several
+       seats, more addresses than seats, or a seat taken elsewhere; or seen too little)
     2  a client session under another role than unified_store carries no fleet prefix (role, address,
        state and start time are listed)
     3  the tool could not measure (psql failed through docker)
@@ -139,6 +146,38 @@ function Find-MachineForAddress {
     return [pscustomobject]@{ Kind = 'none'; Machines = @(); Detail = "plus proche : $closest ($closestNear/$($present.Count) instantanes a 1 pres ; $($offBy[$closest]) a plus de 2, $($holesBy[$closest]) trou(s))" }
 }
 
+# Seats holding the same count in every snapshot make each of their addresses pass for both, so
+# address by address they read ambiguous (measured 2026-12-19 07:00Z: web1 and web2, exit 1 twice).
+# The group is settled when it counts as many public addresses as seats and none of its seats is
+# attributed to another address: the addresses are the group's, one each. One address more than
+# seats means a stranger may be there; a seat taken elsewhere means the same; a lone address for
+# several seats cannot be told from a stranger imitating the count. Returns address -> $true.
+function Resolve-AddressGroups {
+    param([hashtable]$Verdicts)        # address -> Find-MachineForAddress result
+    $groups = @{}                      # seats (sorted, comma-joined) -> addresses
+    foreach ($a in $Verdicts.Keys) {
+        $r = $Verdicts[$a]
+        if ($r.Kind -ne 'ambiguous') { continue }
+        $k = @($r.Machines) -join ','
+        if (-not $groups.ContainsKey($k)) { $groups[$k] = @() }
+        $groups[$k] = @($groups[$k]) + $a
+    }
+    $settled = @{}
+    foreach ($k in $groups.Keys) {
+        $seats = @($k -split ',')
+        $taken = 0
+        foreach ($a in $Verdicts.Keys) {
+            $r = $Verdicts[$a]
+            $shared = @(@($r.Machines) | Where-Object { $seats -contains $_ })
+            if ($r.Kind -eq 'measured' -and $shared.Count -gt 0) { $taken++ }
+        }
+        if (@($groups[$k]).Count -eq $seats.Count -and $taken -eq 0) {
+            foreach ($a in $groups[$k]) { $settled[$a] = $true }
+        }
+    }
+    return $settled
+}
+
 # ---------------------------------------------------------------- self-test
 if ($SelfTest) {
     # Paired snapshots read on production, 2026-12-15 07:26:44Z to 07:27:43Z.
@@ -216,6 +255,41 @@ if ($SelfTest) {
     $pgT = @{}; foreach ($k in $pgS.Keys) { $pgT[$k] = $pgS[$k] }; $pgT['myia-web2-bis'] = @(0, 4, 4, 4, 2, 0, 0, 0)
     $r = Find-MachineForAddress $hostS['51.75.200.22'] $pgT
     Assert ($r.Kind -eq 'ambiguous' -and ($r.Machines -join ',') -eq 'myia-web2,myia-web2-bis') 'two machines with the same profile: ambiguous'
+    # Live run of 2026-12-19 07:00-07:02Z (14 snapshots): web1 and web2 held the same number of
+    # sessions in every snapshot (2, then 3, then 0), so 37.187.180.135 [2,0,0,0,1,3,3,3,0,0,0,0,2,2]
+    # and 51.75.200.22 [2,0,0,0,3,3,3,3,0,0,0,2,2,2] each passed for both seats: address by address
+    # both read ambiguous, and the run returned exit 1 twice that morning. The group counts as
+    # many addresses as seats and neither seat is taken elsewhere: both are the group's.
+    # 92.184.113.152 [7,7,8,9,4,3,3,4,4,9,9,9,8,8] stayed short of the rule against po-2027
+    # (6 of 14 readings within 1, three more than 2 apart): read by hand that day, by elimination.
+    $pgX = [ordered]@{
+        'myia-ai-01'   = @(25,25,25,22,7,7,7,24,23,23,22,6,7,7)
+        'myia-po-2023' = @(0,10,10,10,0,0,0,0,9,9,9,0,0,0)
+        'myia-po-2024' = @(13,13,13,8,0,0,0,8,8,8,7,0,0,0)
+        'myia-po-2025' = @(9,0,0,0,9,9,9,9,0,0,0,6,9,9)
+        'myia-po-2026' = @(15,16,16,10,0,0,0,10,0,0,10,1,1,1)
+        'myia-po-2027' = @(5,5,6,5,2,2,3,3,3,3,3,7,7,7)
+        'myia-po-2028' = @(5,3,2,3,7,7,6,7,7,4,3,3,6,6)
+        'myia-web1'    = @(2,0,0,0,3,3,3,3,0,0,0,2,2,2)
+        'myia-web2'    = @(2,0,0,0,3,3,3,3,0,0,0,2,2,2)
+    }
+    $vx = @{}
+    $vx['37.187.180.135'] = Find-MachineForAddress @(2,0,0,0,1,3,3,3,0,0,0,0,2,2) $pgX
+    $vx['51.75.200.22']   = Find-MachineForAddress @(2,0,0,0,3,3,3,3,0,0,0,2,2,2) $pgX
+    $vx['92.184.113.152'] = Find-MachineForAddress @(7,7,8,9,4,3,3,4,4,9,9,9,8,8) $pgX
+    Assert ($vx['37.187.180.135'].Kind -eq 'ambiguous' -and $vx['51.75.200.22'].Kind -eq 'ambiguous') 'live run 07:00Z: both web addresses pass for web1 and web2'
+    Assert ($vx['92.184.113.152'].Kind -eq 'none') 'live run 07:00Z: 92.184.113.152 stays short of the rule (po-2027 by elimination, read by hand)'
+    $sx = Resolve-AddressGroups $vx
+    Assert ($sx.ContainsKey('37.187.180.135') -and $sx.ContainsKey('51.75.200.22') -and -not $sx.ContainsKey('92.184.113.152')) 'two addresses for two seats with the same count, neither taken elsewhere: the group is settled'
+    $vx2 = @{} + $vx
+    $vx2['92.184.99.99'] = Find-MachineForAddress @(2,0,0,0,3,3,3,3,0,0,0,2,2,2) $pgX
+    $sx = Resolve-AddressGroups $vx2
+    Assert (-not $sx.ContainsKey('37.187.180.135') -and -not $sx.ContainsKey('51.75.200.22') -and -not $sx.ContainsKey('92.184.99.99')) 'three addresses for two seats: a stranger may be there, the ambiguity stays'
+    $sx = Resolve-AddressGroups @{ '37.187.180.135' = $vx['37.187.180.135'] }
+    Assert ($sx.Count -eq 0) 'a lone address for two seats stays ambiguous'
+    $vx3 = @{ 'A' = $vx['37.187.180.135']; 'B' = $vx['51.75.200.22']; 'C' = [pscustomobject]@{ Kind = 'measured'; Machines = @('myia-web1'); Detail = '' } }
+    $sx = Resolve-AddressGroups $vx3
+    Assert ($sx.Count -eq 0) 'a seat of the group attributed elsewhere: a third address for two seats, the ambiguity stays'
     Assert ((Get-AddressClass '90.65.170.144' $site) -eq 'site') 'class: site address'
     Assert ((Get-AddressClass '10.1.2.3' $site) -eq 'privee') 'class: 10/8 private'
     Assert ((Get-AddressClass '172.16.5.6' $site) -eq 'privee') 'class: 172.16/12 private'
@@ -306,6 +380,11 @@ for ($s = 0; $s -lt $Samples; $s++) {
 
 Write-Output '=== 2. ADRESSES DES PAIRS ==='
 if ($site.Count -gt 0) { Write-Output "adresse du site ($PublicHost) : $($site -join ', ') — les sieges du reseau local arrivent avec elle (NAT miroir de la box)" }
+$verdicts = @{}      # public address -> Find-MachineForAddress result
+foreach ($a in $hostSnapshots.Keys) {
+    if ((Get-AddressClass $a $site) -eq 'publique') { $verdicts[$a] = Find-MachineForAddress $hostSnapshots[$a] $fleetSnapshots }
+}
+$settled = Resolve-AddressGroups $verdicts
 $unattributed = 0
 foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
     $class = Get-AddressClass $a $site
@@ -316,14 +395,20 @@ foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
         if ($class -eq 'inconnue') { $unattributed++ }
         continue
     }
-    $r = Find-MachineForAddress $hostSnapshots[$a] $fleetSnapshots
-    switch ($r.Kind) {
-        'measured'  { $verdict = "attribuee (mesure) = $($r.Machines[0])" }
-        'ambiguous' { $verdict = "AMBIGUE = $($r.Machines -join ' / ')" }
-        'too-few'   { $verdict = "NON ATTRIBUEE (vue trop peu : $($r.Detail))" }
-        default     { $verdict = "NON ATTRIBUEE ($($r.Detail))" }
+    $r = $verdicts[$a]
+    $attributed = ($r.Kind -eq 'measured')
+    if ($r.Kind -eq 'ambiguous' -and $settled.ContainsKey($a)) {
+        $attributed = $true
+        $verdict = "attribuee (mesure, ensemble) = $($r.Machines -join ' | ') — memes comptes, non departageables"
+    } else {
+        switch ($r.Kind) {
+            'measured'  { $verdict = "attribuee (mesure) = $($r.Machines[0])" }
+            'ambiguous' { $verdict = "AMBIGUE = $($r.Machines -join ' / ')" }
+            'too-few'   { $verdict = "NON ATTRIBUEE (vue trop peu : $($r.Detail))" }
+            default     { $verdict = "NON ATTRIBUEE ($($r.Detail))" }
+        }
     }
-    if ($r.Kind -ne 'measured') { $unattributed++ }
+    if (-not $attributed) { $unattributed++ }
     Write-Output ('{0,-18} publique               {1}   [{2}]' -f $a, $verdict, $vector)
 }
 
@@ -355,5 +440,5 @@ if ($unattributed -gt 0) {
     Write-Output "exit 1 : $unattributed adresse(s) publique(s) non attribuee(s) (voir 2) — relancer avec -Samples 14 avant de conclure"
     exit 1
 }
-Write-Output 'exit 0 : toute adresse publique est attribuee, aucune session etrangere par le role'
+Write-Output 'exit 0 : toute adresse publique est attribuee (a un siege, ou a un ensemble de sieges aux memes comptes), aucune session etrangere par le role'
 exit 0
