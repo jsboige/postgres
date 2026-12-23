@@ -9,7 +9,9 @@
     Pipeline:
       1. POISON-GUARD: query pg_tables; abort (exit 2) if conversations table is
          missing or has fewer rows than -MinRows.
-      2. pg_dump in custom format (-Fc) via docker exec.
+      2. pg_dump in custom format (-Fc) written inside the container (-f), copied to the
+         host with docker cp; the container copy is removed in a finally. One extraction
+         per run (2026-12-23: the stdout path held the whole archive in pwsh memory).
       3. Copy to GDrive offsite (-SharedPath) and local disk (-LocalCopyDir),
          bounded retry (3 attempts, 120 s apart) per destination — one leg
          failing must not kill the others (incident 2026-10-30).
@@ -159,24 +161,34 @@ if ($missing.Count -eq 0) {
     # No destination has today's: create a fresh pg_dump.
     $tmp = Join-Path $env:TEMP $dumpLeaf
     if ($PSCmdlet.ShouldProcess("${ContainerName}:${DbName}", 'pg_dump -Fc')) {
+        # One extraction only (2026-12-23): pg_dump -f inside the container, docker cp to the host,
+        # container copy removed in a finally — a failed docker cp no longer leaves the whole
+        # archive in the container's /tmp.
+        # Tested and rejected (2026-06-11 -> 2026-12-23): pg_dump to stdout captured in a variable
+        # held the entire archive in pwsh memory (reported: 6.6 GB for a 1.7 GB dump, blackbox of
+        # ai-01:Maintenance), and the stdout pipe into Set-Content -AsByteStream always failed
+        # ("le contenu doit etre de type octet"), so every run extracted the database three times.
+        $containerPath = "/tmp/$dumpLeaf"
+        $dumpWatch = [System.Diagnostics.Stopwatch]::StartNew()
         try {
-            $dumpOut = docker exec $ContainerName pg_dump -U $DbUser -d $DbName -Fc --no-password 2>&1
-            if ($LASTEXITCODE -ne 0) { throw "pg_dump exit ${LASTEXITCODE}: $dumpOut" }
-            # pg_dump to stdout inside container, redirect to file on host
-            $null = docker exec $ContainerName pg_dump -U $DbUser -d $DbName -Fc --no-password 2>$null |
-                Set-Content -Path $tmp -AsByteStream -ErrorAction Stop
-            # Note: docker exec pipe to host file. Alternative: docker cp after writing inside container.
-            # The pipe approach avoids intermediate container filesystem writes.
+            $dumpErr = docker exec $ContainerName pg_dump -U $DbUser -d $DbName -Fc --no-password -f $containerPath 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "pg_dump exit ${LASTEXITCODE}: $(($dumpErr | ForEach-Object { "$_" }) -join ' ')" }
+            $cpErr = docker cp "${ContainerName}:${containerPath}" $tmp 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "docker cp exit ${LASTEXITCODE}: $(($cpErr | ForEach-Object { "$_" }) -join ' ')" }
         } catch {
-            # Fallback: dump inside container then docker cp
-            Write-Log "Direct pipe failed, trying docker cp fallback: $($_.Exception.Message)" 'WARN'
-            $containerPath = "/tmp/$dumpLeaf"
-            $null = docker exec $ContainerName pg_dump -U $DbUser -d $DbName -Fc -f $containerPath 2>&1
-            if ($LASTEXITCODE -ne 0) { Write-Log "FATAL: pg_dump failed" 'ERROR'; exit 1 }
-            docker cp "${ContainerName}:${containerPath}" $tmp
-            if ($LASTEXITCODE -ne 0) { Write-Log "FATAL: docker cp failed" 'ERROR'; exit 1 }
-            docker exec $ContainerName rm -f $containerPath
+            Write-Log "FATAL: $($_.Exception.Message)" 'ERROR'
+            # A partial host copy is no backup: drop it, the next run starts clean.
+            if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+            exit 1
+        } finally {
+            try {
+                $rmErr = docker exec $ContainerName rm -f $containerPath 2>&1
+                if ($LASTEXITCODE -ne 0) { throw "exit ${LASTEXITCODE}" }
+            } catch {
+                Write-Log "Container copy NOT removed: ${ContainerName}:${containerPath} ($($_.Exception.Message) $(($rmErr | ForEach-Object { "$_" }) -join ' '))" 'WARN'
+            }
         }
+        Write-Log ("Dump extracted in {0} s (pg_dump -f in the container, docker cp to the host)" -f [int]$dumpWatch.Elapsed.TotalSeconds)
 
         if (-not (Test-Path $tmp) -or (Get-Item $tmp).Length -eq 0) {
             Write-Log 'FATAL: dump file is empty or missing' 'ERROR'; exit 1
