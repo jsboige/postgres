@@ -1,0 +1,127 @@
+# #5072 — étape (c) 2, exécution du siège pilote (23/12/2026)
+
+Plan et vocabulaire : `security-5072-roles-dedies.md`, `security-5072-proposal-transition.md`.
+Ce fichier consigne ce qui a **été exécuté**, ses preuves, et ce qui reste.
+
+## Décision et annonces
+
+- **Q-PG-4 close le 23/12** : réponse user « oui à tout » (RAPPORTÉE par `myia-ai-01:CoursIA`, DM
+  `msg-20261223T073032-7571ca`, relevé 07:23Z) → option **(d)**, la mise en place est déléguée à la
+  lane. Ordre acté : **(a) siège pilote d'abord**. Le même relevé lève l'accord préalable pour les
+  interruptions courtes annoncées.
+- Registre : `askuser-pg-20261223T1905Z` (0 question ouverte, plus d'entrée).
+- Annonce `pg-5072-step2-annonce-20261223T1905Z` (global + crossPost workspace-roo-extensions,
+  workspace-postgres, machine). Pilote proposé : `myia-ai-01:roo-extensions`.
+- Réponse du pilote (19:20Z, workspace-postgres) : **aucune objection**, trois points repris plus bas ;
+  bascule côté siège annoncée vers **24/12 00:30Z**.
+
+## Répétition sur conteneur jetable (avant tout geste de production)
+
+Conteneur `pg-reh-seat`, image `postgres:18-trixie`, `POSTGRES_USER=store_admin`,
+`POSTGRES_DB=unified_store`, port hôte **55451**, mot de passe aléatoire tenu en variable shell
+(jamais affiché). Schéma de production restauré par `pg_dump --schema-only` pipé dans le jetable
+(11 tables), rôle `unified_store` recréé en simple LOGIN.
+
+| Étape | Résultat |
+|---|---|
+| `--check` | exit 0 |
+| création (`--seat myia-ai-01.roo-extensions`, `--store-in` jetable) | exit 0, toutes les preuves |
+| `--remove` | exit 0 |
+| `--remove-group` | exit 0 |
+
+Conteneur détruit (`docker rm -f -v pg-reh-seat`), fichier de crédentials de répétition supprimé.
+Contrôle de parité sur le jetable non obtenu (oubli de `-i` sur `docker exec … psql` : psql lit EOF) ;
+la parité a donc été mesurée **sur la production**, après création (ci-dessous).
+
+## `--check` sur la production
+
+`create-seat-role.sh --seat myia-ai-01.roo-extensions --check --container postgres_production`
+→ **exit 0** : rôle absent, groupe absent, 11 tables vues, pas de plafond `pg_hba` installé.
+
+## Le geste (production)
+
+```
+bash myia_postgres/scripts/security/create-seat-role.sh \
+  --seat myia-ai-01.roo-extensions \
+  --store-in D:/postgres/.tmp/seat-myia-ai-01-roo-extensions.env \
+  --container postgres_production --host-port 5433 --allow-production
+```
+
+**exit 0 — `CREATED | seat.myia-ai-01.roo-extensions on postgres_production at 2026-12-23T19:58:13Z`**
+(fenêtre 19:57:25Z → 19:58:13Z). Aucune coupure : création de rôles uniquement, pas de redémarrage.
+
+Ce qui a changé :
+- groupe **`store_fleet`** (`NOLOGIN`) créé ; il porte les droits DML des 11 tables et des 3 séquences,
+  et les **droits par défaut** pour les tables et séquences à venir créées par `store_admin` ;
+- **`unified_store` est membre de `store_fleet`** (ses droits propres sont inchangés — le compte partagé
+  continue de fonctionner exactement comme avant jusqu'au geste 5) ;
+- rôle **`seat.myia-ai-01.roo-extensions`** créé : LOGIN, `super=false`, `createdb=false`,
+  `createrole=false`, `replication=false`, `bypassrls=false`, membre de `store_fleet`.
+
+Preuves rendues par le script (toutes PASS) : attributs du rôle · appartenance au groupe ·
+chemin TCP protégé par mot de passe (un faux mot de passe est refusé) · session TCP ouverte avec le
+sien · `CREATE DATABASE` refusé · lecture de `conversations` avec ses propres crédentials ·
+SELECT / INSERT / UPDATE / DELETE sur `conversations` via `store_fleet` · annulation automatique sur
+preuve échouée (non déclenchée).
+
+## Parité mesurée avec `unified_store` (lecture seule, après création)
+
+| Contrôle | Résultat |
+|---|---|
+| tables, 7 droits × 11 tables | `tables_parity_diff = 0` ; DML sans TRUNCATE : 11/11 |
+| séquences | `seq_parity_diff = 0` |
+| fonctions | `func_parity_diff = 0` |
+| schéma `public` | USAGE oui / CREATE non, identique des deux côtés |
+| base | CONNECT, TEMP identiques |
+| droits par défaut | `store_fleet` ajouté aux mêmes ACL que `unified_store` (`rU` sur séquences, `arwd` sur tables) |
+| réglages par rôle | `pg_db_role_setting` vide ; `rolinherit=t`, `rolconnlimit=-1` des deux côtés |
+| ACL par colonne | 0 ligne |
+| sessions | 0 sous le nouveau rôle ; 35 sous `unified_store` (inchangé) |
+
+## Remise du mot de passe (jamais dans un canal)
+
+Fichier neuf **`D:\postgres\.tmp\seat-myia-ai-01-roo-extensions.env`** (289 octets, mode 600,
+`PGUSER` + `PGPASSWORD` seuls, sans `application_name`, ignoré par git, hors dépôt au sens des commits).
+Chemin transmis à roo-extensions par le post `pg-5072-pilote-role-20261223T2006Z` (global + crossPost
+workspace-roo-extensions et workspace-postgres) — **le chemin seul, jamais la valeur**.
+**La lane supprime ce fichier une fois la bascule confirmée** (fichier nommé, suppression isolée).
+
+## Réponses aux trois points du pilote
+
+1. **`application_name`** : le fichier n'en porte pas ; la chaîne de connexion garde leur étiquette
+   `roo-state-manager:writer|reader:<siège>:<build>` ; c'est désormais le **rôle** qui nomme le siège
+   côté serveur (`pg_stat_activity.usename`, `connection authorized: user=seat.…`).
+2. **ai-01 ne prouve ni TLS ni la règle publique** (boucle locale) : accepté. **Avant le plafond
+   `pg_hba`, un second siège distant** — po-2024 proposé par le pilote — prouvera ce chemin avec son
+   propre rôle.
+3. **Portée du `.env`** : exact, il sert tous les hôtes RSM d'ai-01 et la passerelle, pas un seul
+   processus. Personne n'est coupé pendant la bascule : le compte partagé reste admis jusqu'au geste 5.
+   Leur complément : les 17 lots refusés de 13:44Z ne portaient **aucun message** (16
+   `upsertConversationOnly` + 1 `syncRooSyncDashboard`) — point clos.
+
+## Suite et retour arrière
+
+- **Attendu du pilote** : bascule vers 24/12 00:30Z (essai isolé lecture / écriture / verrou, puis
+  `.env`, puis rechargement, annoncé avant et après). La lane vérifie alors les sessions sous
+  `seat.myia-ai-01.roo-extensions` dans `pg_stat_activity` et les lignes
+  `connection authorized: user=seat.…` du journal, puis supprime le fichier de crédentials.
+- **Second siège distant** (po-2024) avant le plafond, puis geste 3 `cap-with-seat.sh … --apply
+  --container postgres_production --allow-role … --probe-role … --allow-production`, geste 5 retrait de
+  `unified_store`, geste 6 recréation du conteneur (coupure ~1–2 min, image plus récente au passage).
+- **Retour arrière siège** : ancienne chaîne + rechargement MCP.
+- **Retour arrière serveur** (répétés ce soir sur jetable) :
+  `create-seat-role.sh --remove --seat myia-ai-01.roo-extensions --container postgres_production
+  --allow-production` puis `--remove-group --container postgres_production --allow-production`.
+
+## Erreurs de la lane au journal serveur pendant ce cycle (hors fenêtre du dump)
+
+1. `ERROR: role ""seat.myia-ai-01.roo-extensions"" does not exist` (19:59:38Z) —
+   `has_table_privilege(text, oid, text)` attend le **nom de rôle nu**, pas un identifiant SQL entre
+   guillemets. Corrigé en `'seat.myia-ai-01.roo-extensions'`.
+2. `ERROR: type "regdatabase" does not exist` (20:01:24Z) — pas de type `regdatabase` ; remplacé par
+   une jointure `pg_database d ON d.oid = s.setdatabase` avec `coalesce(..., '<all>')`.
+3. Rappel (déjà connu) : `docker exec … psql` sur un heredoc exige `-i`, sinon aucune sortie.
+
+Les deux FATAL `password authentication failed for user "seat.myia-ai-01.roo-extensions"` et l'ERROR
+`permission denied to create database` de 19:57–19:58Z sont les **preuves attendues** du script, pas
+des incidents.
