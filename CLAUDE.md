@@ -41,11 +41,11 @@ PostgreSQL is the atypical case where the main repo cannot host our workflow: `p
 | Repo | Path | Role |
 |------|------|------|
 | `jsboige/postgres` ← docker-library/postgres | `d:\postgres` (THIS workspace) | Operational fork: image packaging, entrypoint, `myia_postgres/` customizations, PRs/issues upstream possible |
-| `postgres/postgres` (mirror, read-only) | `d:\postgres-src` | **REFERENCE ONLY** (blobless clone): dive into the C source, follow dev `master`, switch `REL_*_STABLE` branches. Never PR from here — server patches go to pgsql-hackers. If we ever need a patched server binary, the patch is applied at image-build time in THIS fork's Dockerfile. |
+| `postgres/postgres` (mirror, read-only) | `d:\postgres-src` — **absent since 2026-12-23** (removed by the disk-root cleanup of ai-01:Maintenance; not a submodule, nothing in this repo points at it) | **REFERENCE ONLY** (blobless clone): dive into the C source, follow dev `master`, switch `REL_*_STABLE` branches. Never PR from here — server patches go to pgsql-hackers. If we ever need a patched server binary, the patch is applied at image-build time in THIS fork's Dockerfile. Recreate on demand: `git clone --filter=blob:none https://github.com/postgres/postgres.git d:\postgres-src` (nothing to preserve: the mirror is public and read-only). |
 
 ## Upstream sync
 
 - `origin` = https://github.com/jsboige/postgres (this fork)
 - `upstream` = https://github.com/docker-library/postgres
 - Periodically `git fetch upstream && git merge upstream/master` — customizations isolated in `myia_postgres/` + this file keep merges trivial.
-- Source reference: `git -C d:\postgres-src fetch origin` to track server development.
+- Source reference: `git -C d:\postgres-src fetch origin` to track server development — only once the reference clone has been recreated (see the table above).
