@@ -1,7 +1,9 @@
-# Server observability — `log_lock_waits` and `track_io_timing`
+# Server observability — `log_lock_waits`, `track_io_timing`, `log_line_prefix %a`, `log_connections`
 
-Status: **applied in production on 2026-12-13** (07:27Z, reload only, no session cut).
-Rollback: two `ALTER SYSTEM RESET` + `pg_reload_conf()` — see "Rollback" below.
+Status: batch 1 **applied in production on 2026-12-13** (07:27Z, reload only, no
+session cut); batch 2 (`log_line_prefix = '%m [%p] app=%a '` and
+`log_connections = on`) **applied on 2026-12-23** (02:32Z, reload only) — see
+"Batch 2" at the end. Rollback: `ALTER SYSTEM RESET` + `pg_reload_conf()`.
 
 ## Why
 
@@ -72,7 +74,8 @@ state probe before and after.
 
 - `log_min_duration_statement`: it would write the text of every slow statement,
   and what the client's statements contain has not been audited.
-- `log_connections` / `log_disconnections`: 90 746 sessions in 11 h on 2026-12-12.
+- `log_disconnections`: 90 746 sessions in 11 h on 2026-12-12; `log_connections`
+  was in this list until 2026-12-23 — see "Batch 2".
 - `log_parameter_max_length = 0`: no measured leak to close — with the default,
   the real driver's path logs placeholders only.
 
@@ -176,3 +179,77 @@ Read with `python -I scripts/monitoring/pg_serverlog_scan.py` on a
   server start and `log_temp_files` is `-1`, so the statements that spill are
   not named. Both would be new settings: rehearse, then announce, as for the
   first two.
+
+## Batch 2 — application name in the prefix and connection logging (2026-12-23)
+
+Asked by `myia-ai-01:roo-extensions` (roo-extensions#5330 and #5352): the log
+could not say which seat caused an error (web1 measured on 2026-12-22 that
+`log_line_prefix` was `%m [%p] `, while the clients already send
+`roo-state-manager:<role>:<seat>:build-<id>`), and a successful connection
+left no trace at all (the 2026-12-11 incident cannot be proven, nor a next one).
+
+| Setting | Before | Value | Context | What it writes |
+|---|---|---|---|---|
+| `log_line_prefix` | `%m [%p] ` | `%m [%p] app=%a ` | `sighup` | `app=<name>` on every line of a session that sent an application name, `app= ` otherwise |
+| `log_connections` | empty (off) | `on` | `superuser-backend` | 3 `LOG` lines per connection: `connection received: host=… port=…`, `connection authenticated: user="…" method=… (…/pg_hba.conf:N)`, `connection authorized: user=… database=… application_name=… ‹SSL enabled (…)›` |
+
+PG 18 note: `log_connections` is a string list (`receipt`, `authentication`,
+`authorization`, `setup_durations`, `all`; `on` is kept as the first three) and
+its context is `superuser-backend`, not `sighup`: a reload is still enough
+because the postmaster takes the new value from the config file and hands it to
+each subsequently-started backend (`src/backend/utils/misc/guc.c`, PGC_BACKEND
+case). Rehearsal confirmed it: `pending_restart = false`, new backends see it.
+
+### Rehearsal (2026-12-23 02:30–02:31Z, throwaway PG 18.7 `pg-reh-log`, removed after)
+
+Script: `.tmp/obs-20261223/rehearse-log-connections.sh` (throwaway only; password
+`reh`; production read-only). Observed:
+
+- `ALTER SYSTEM` ×2 + `pg_reload_conf()` → `pg_settings` shows the new values
+  with `pending_restart = f`, `pg_file_settings` reports `applied = t`.
+- On the three connection lines the prefix reads **`app=[unknown]`** (the
+  application name is not set yet): the name is in the text of the
+  `connection authorized: … application_name=…` line, and `app=<name>` on every
+  later line of that session. Lines with no application name read `app= `.
+- A bounded error from `PGAPPNAME=roo-state-manager:probe:myia-web1` logs
+  `app=roo-state-manager:probe:myia-web1 ERROR: division by zero` and its
+  `STATEMENT: SELECT 1/0` with the same prefix.
+
+### Production apply (2026-12-23 02:32:12Z)
+
+- 66 sessions before, 67 after; container `Up (healthy)`; both handshakes
+  `PG OK`; 0 line `terminated` / `shutting down` in the log after the reload.
+- Log: `received SIGHUP, reloading configuration files`, then
+  `app= LOG: parameter "log_line_prefix" changed to "%m [%p] app=%a "` and
+  `parameter "log_connections" changed to "on"`. `pg_settings`: both
+  `source = configuration file`, `pending_restart = f`.
+- First remote connection lines (02:32:13Z):
+  `02:32:13.756 UTC [29667] app=[unknown] LOG: connection authorized: user=unified_store database=unified_store application_name=roo-state-manager:writer:myia-web1:build-688fc036236d89f4 SSL enabled (protocol=TLSv1.3, cipher=TLS_AES_256_GCM_SHA384, bits=256)`.
+  Sessions without application name (gateway, psql) read `app= ` / no
+  `application_name=` in the message.
+- Bounded error probe (lane, not web1): local socket, `app=roo-state-manager:probe:myia-ai-01`,
+  `SELECT 1/0` → `02:32:26.577 UTC [29733] app=roo-state-manager:probe:myia-ai-01 ERROR: division by zero`
+  + `STATEMENT: SELECT 1/0`; connection lines of the same pid read
+  `app=[unknown] LOG: connection received: host=[local]`.
+- **Volume**: 93 connections in the first 35 s (reader pools of the seats
+  reconnect about 2–4 times a second) ⇒ 3 lines each ≈ 100–150 MB/day.
+  The container's log driver is `local` with no rotation
+  (`HostConfig.LogConfig = {"Type":"local","Config":{}}`); C: has 390 GiB free.
+  **Follow-up**: add `logging: {driver: local, options: {max-size: 50m,
+  max-file: 3}}` to `docker-compose.production.yml` at the next planned
+  recreate (step 2 of #5072); not done on 2026-12-23 (a recreate cuts the
+  service; freeze of 2026-12-17).
+- The scanner `scripts/monitoring/pg_serverlog_scan.py` reads the new prefix
+  (self-test 21/21; re-read on the rehearsal log lines: 5 received / 5
+  authenticated / 5 authorized, errors by application name).
+
+### Check / rollback (batch 2)
+
+```sql
+select name, setting, source, pending_restart from pg_settings
+  where name in ('log_line_prefix','log_connections');
+-- rollback
+ALTER SYSTEM RESET log_line_prefix;
+ALTER SYSTEM RESET log_connections;
+SELECT pg_reload_conf();
+```

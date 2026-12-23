@@ -28,9 +28,11 @@ import re
 import sys
 import tempfile
 
+# log_line_prefix is '%m [%p] ' up to 2026-12-23, '%m [%p] app=%a ' from then on
+# (the application name is empty for a session that sent none: "app= LOG: ...").
 HEAD = re.compile(
     r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z '
-    r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? UTC \[(\d+)\] ([A-Z]+):\s+(.*)$'
+    r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? UTC \[(\d+)\] (?:app=(\S*) )?([A-Z]+):\s+(.*)$'
 )
 ATTACHED_LEVELS = ('DETAIL', 'HINT', 'QUERY', 'CONTEXT', 'STATEMENT')
 # `docker logs -t` stamps the continuation lines of a multi-line field as well
@@ -48,6 +50,9 @@ PATTERNS = [
     ('client_reset', re.compile(r'could not receive data from client')),
     ('tls_handshake_eof', re.compile(r'could not accept SSL connection')),
     ('unexpected_eof', re.compile(r'unexpected EOF on client connection')),
+    ('conn_received', re.compile(r'connection received:')),
+    ('conn_authenticated', re.compile(r'connection authenticated:')),
+    ('conn_authorized', re.compile(r'connection authorized:')),
     ('auth_failed', re.compile(r'password authentication failed for user "([^"]+)"')),
     ('no_role', re.compile(r'role "([^"]+)" does not exist')),
     ('no_database', re.compile(r'database "[^"]+" does not exist')),
@@ -65,15 +70,16 @@ NAMED = dict(PATTERNS)
 
 
 class Entry(object):
-    __slots__ = ('when', 'clock', 'pid', 'level', 'msg', 'attached')
+    __slots__ = ('when', 'clock', 'pid', 'level', 'msg', 'attached', 'app')
 
-    def __init__(self, when, clock, pid, level, msg):
+    def __init__(self, when, clock, pid, level, msg, app=''):
         self.when = when
         self.clock = clock
         self.pid = pid
         self.level = level
         self.msg = msg
         self.attached = []
+        self.app = app
 
 
 def parse(path):
@@ -88,13 +94,14 @@ def parse(path):
                 frac = (m.group(7) or '0')[:3]
                 when = datetime.datetime(*(int(m.group(i)) for i in range(1, 7)))
                 clock = '%s:%s:%s.%s' % (m.group(4), m.group(5), m.group(6), frac)
-                level, msg = m.group(9), m.group(10)
+                level, msg = m.group(10), m.group(11)
+                app = m.group(9) or ''
                 if level in ATTACHED_LEVELS and m.group(8) in by_pid:
                     pair = [level, msg]
                     by_pid[m.group(8)].attached.append(pair)
                     last = pair
                 else:
-                    e = Entry(when, clock, m.group(8), level, msg)
+                    e = Entry(when, clock, m.group(8), level, msg, app)
                     entries.append(e)
                     by_pid[m.group(8)] = e
                     last = e
@@ -155,18 +162,34 @@ def print_report(entries, out=sys.stdout):
         if ctr:
             out.write('%s by role: %s\n' % (name, ', '.join('%s=%d' % kv for kv in ctr.most_common())))
 
+    app_rx = re.compile(r'application_name=(\S+)')
+    auth_apps = collections.Counter()
+    for e, _ in hits['conn_authorized']:
+        am = app_rx.search(e.msg)
+        auth_apps[am.group(1) if am else '(no application_name)'] += 1
+    if auth_apps:
+        out.write('connection authorized by application: %s\n' % ', '.join(
+            '%s=%d' % kv for kv in auth_apps.most_common(12)))
+
+    err_apps = collections.Counter(e.app or '(no app)' for e in entries
+                                   if e.level in ('ERROR', 'FATAL', 'PANIC', 'WARNING'))
+    if err_apps and any(k != '(no app)' for k in err_apps):
+        out.write('ERROR/FATAL/PANIC/WARNING by app prefix: %s\n' % ', '.join(
+            '%s=%d' % kv for kv in err_apps.most_common(12)))
+
     hours = collections.OrderedDict()
     for e in entries:
         hours.setdefault(e.when.strftime('%m-%d %H'), collections.Counter())['entries'] += 1
     for name in ('statement_timeout', 'lock_wait_named', 'auth_failed', 'no_role', 'client_reset',
-                 'tls_handshake_eof'):
+                 'tls_handshake_eof', 'conn_authorized'):
         for e, _ in hits[name]:
             hours[e.when.strftime('%m-%d %H')][name] += 1
-    out.write('per hour UTC  entries  stmt_timeout  lock_wait  auth_fail  client_reset  tls_eof\n')
+    out.write('per hour UTC  entries  stmt_timeout  lock_wait  auth_fail  client_reset  tls_eof  conn_ok\n')
     for key, h in hours.items():
-        out.write('  %s  %6d  %12d  %9d  %9d  %12d  %7d\n' % (
+        out.write('  %s  %6d  %12d  %9d  %9d  %12d  %7d  %7d\n' % (
             key, h['entries'], h['statement_timeout'], h['lock_wait_named'],
-            h['auth_failed'] + h['no_role'], h['client_reset'], h['tls_handshake_eof']))
+            h['auth_failed'] + h['no_role'], h['client_reset'], h['tls_handshake_eof'],
+            h['conn_authorized']))
 
     if hits['statement_timeout']:
         out.write('statement timeouts (clock | statement):\n')
@@ -229,6 +252,18 @@ FIXTURE = """\
 2026-12-13T16:10:00.000000000Z 2026-12-13 16:10:00.000 UTC [104] LOG:  checkpoint complete: wrote 42 buffers (0.3%); 0 WAL file(s) added
 """
 
+# log_line_prefix '%m [%p] app=%a ' and log_connections = on (2026-12-23).
+# Connection lines: the prefix says app=[unknown] (observed on PG 18.7 in rehearsal, 2026-12-23
+# 02:31Z) — the application name is not set yet; the authorized line carries it in the message.
+NEW_FIXTURE = """\
+2026-12-23T02:30:00.100000000Z 2026-12-23 02:30:00.100 UTC [2001] app=[unknown] LOG:  connection received: host=172.17.0.1 port=54321
+2026-12-23T02:30:00.110000000Z 2026-12-23 02:30:00.110 UTC [2001] app=[unknown] LOG:  connection authenticated: user="unified_store" method=scram-sha-256 (/var/lib/postgresql/18/docker/pg_hba.conf:105)
+2026-12-23T02:30:00.120000000Z 2026-12-23 02:30:00.120 UTC [2001] app=[unknown] LOG:  connection authorized: user=unified_store database=unified_store application_name=roo-state-manager:writer:myia-web1:build-abc
+2026-12-23T02:30:05.000000000Z 2026-12-23 02:30:05.000 UTC [2002] app=roo-state-manager:probe:myia-web1 ERROR:  division by zero
+2026-12-23T02:30:05.000100000Z 2026-12-23 02:30:05.000 UTC [2002] app=roo-state-manager:probe:myia-web1 STATEMENT:  SELECT 1/0
+2026-12-23T02:30:06.000000000Z 2026-12-23 02:30:06.000 UTC [2003] app= LOG:  connection received: host=172.17.0.1 port=54322
+"""
+
 
 def self_test(out=sys.stdout):
     checks = []
@@ -245,6 +280,15 @@ def self_test(out=sys.stdout):
         import os
         os.unlink(path)
     counts, hits = count_patterns(entries)
+
+    with tempfile.NamedTemporaryFile('w', suffix='.log', delete=False, encoding='utf-8') as fh:
+        fh.write(NEW_FIXTURE)
+        path2 = fh.name
+    try:
+        new_entries = parse(path2)
+    finally:
+        os.unlink(path2)
+    new_counts, new_hits = count_patterns(new_entries)
 
     check('entries parsed', len(entries), 11)
     check('statement timeouts', counts['statement_timeout'], 2)
@@ -264,6 +308,17 @@ def self_test(out=sys.stdout):
     check('checkpoints', counts['checkpoint_complete'], 1)
     check('largest silence seconds',
           int(max((b.when - a.when).total_seconds() for a, b in zip(entries, entries[1:]))), 17564)
+    check('app-prefix entries parsed', len(new_entries), 5)
+    check('connection received', new_counts['conn_received'], 2)
+    check('connection authenticated', new_counts['conn_authenticated'], 1)
+    check('connection authorized', new_counts['conn_authorized'], 1)
+    err = [e for e in new_entries if e.level == 'ERROR']
+    check('error keeps its app name', err[0].app if err else None, 'roo-state-manager:probe:myia-web1')
+    check('error keeps its statement', statement_of(err[0]) if err else None, 'SELECT 1/0')
+    check('empty app is not a name', new_entries[-1].app, '')
+    auth_msg = new_hits['conn_authorized'][0][0].msg if new_hits['conn_authorized'] else ''
+    check('authorized line names the application',
+          'application_name=roo-state-manager:writer:myia-web1:build-abc' in auth_msg, True)
     failed = [c for c in checks if not c[1]]
     print('SELF-TEST %d/%d %s' % (len(checks) - len(failed), len(checks),
                                   'PASS' if not failed else 'FAIL'), file=out)
