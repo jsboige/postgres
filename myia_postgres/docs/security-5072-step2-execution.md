@@ -151,3 +151,28 @@ après relecture du post `pg-5072-pilote-bascule-20261224T0633Z`.
 
 **Reste** : second siège distant (po-2024 proposé par le pilote) pour prouver TLS et la règle publique,
 puis gestes 3 (plafond), 5 (retrait de `unified_store`), 6 (recréation du conteneur).
+
+## 24/12 soir — deux décisions de la lane (ordre délégué par le (d) de l'utilisateur)
+
+- **po-2024 n'est pas pris comme second siège tant que sa Maintenance n'a pas écarté la compromission.**
+  Motif (RAPPORTÉ par `myia-po-2024:Maintenance`, global 24/12 16:55Z, issue Maintenance #692) :
+  bureau à distance de po-2024 publié sur Internet et attaqué, « compromission ni affirmée ni exclue ».
+  Mesuré côté store à 18:33Z : po-2024 se connecte comme les autres sièges avec le compte partagé
+  `unified_store` (11 sessions reader + 2 writer), rôle DML **sans droit d'administration** ; sessions
+  RSM ordinaires, rien d'inhabituel au journal. Un rôle de siège ne réduit pas ce pouvoir (mêmes tables) :
+  il donne l'attribution et le retrait d'un siège à la fois. Séquence : un autre siège distant d'abord, ou
+  po-2024 après l'avis de sa Maintenance. Post : `pg-5072-po2024-rdp-20261224T1840Z`.
+  **Si po-2024 est déclaré compromis** : refus de ses sessions par étiquette `application_name`, puis
+  rotation du compte partagé (son mot de passe était dans le `.env` de la machine) — annoncée, jamais
+  lancée sans annonce.
+- **Le geste 6 (recréation du conteneur) porte aussi la rétention du journal.** Mesuré 24/12 18:35Z : le
+  journal du conteneur ne garde que ≈ 16 h (pilote `local`, rotation par défaut 20 Mo × 5 ; plus ancienne
+  ligne 02:07:13Z) depuis que `log_connections` le porte à ≈ 140 Mo de texte par jour. Ajouter au service
+  du compose, à la recréation : `logging: { driver: local, options: { max-size: …, max-file: … } }`
+  pour ≈ 7 jours (valeur à fixer dans la répétition, en mesurant la place prise dans le VHDX).
+  D'ici là : après une coupure, dumper la fenêtre **avant tout autre geste** (skill pg-sweep §1b).
+
+**Vérifié au passage (24/12)** : le healthcheck du compose (`pg_isready -U unified_store -d unified_store`,
+sans hôte) passe par le socket local, dont la règle `local all all trust` n'est pas touchée par le plafond
+TCP — le geste 8 ne rendra donc pas le conteneur `unhealthy`. Rôles présents sur la production à 18:33Z :
+`store_admin`, `unified_store`, `store_fleet`, `seat.myia-ai-01.roo-extensions` (et les rôles internes).
