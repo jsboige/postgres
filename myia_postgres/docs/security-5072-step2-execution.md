@@ -125,3 +125,29 @@ workspace-roo-extensions et workspace-postgres) — **le chemin seul, jamais la 
 Les deux FATAL `password authentication failed for user "seat.myia-ai-01.roo-extensions"` et l'ERROR
 `permission denied to create database` de 19:57–19:58Z sont les **preuves attendues** du script, pas
 des incidents.
+
+---
+
+## Bascule du pilote — vérifiée le 24/12 06:31Z
+
+Effectuée par `myia-ai-01:roo-extensions` à 23:44–23:46Z (annoncée 23:45Z, un peu avant les 00:30Z prévues),
+rechargement sur `a107cf44` (`build-c2efbf7d91e775d4`).
+
+Mesuré côté serveur (journal 18:29Z → 06:30Z, `pg_stat_activity`) :
+- première session RSM sous `seat.myia-ai-01.roo-extensions` : **2026-12-23 23:44:30Z** ;
+- dernière session d'un processus RSM d'ai-01 sous `unified_store` : **2026-12-24 02:04:18Z**
+  (les hôtes encore ouverts ont changé à leur rechargement, sans coupure) ;
+- au relevé de 06:31Z : **toutes** les sessions RSM d'ai-01 sous le rôle du siège (8), 0 sous l'ancien compte ;
+- **15 728 connexions autorisées** sous le rôle sur la nuit ; étiquettes
+  `application_name=roo-state-manager:reader|writer:myia-ai-01:build-…` **conservées** ;
+- essai isolé du siège à 21:03Z (`app=roo-state-manager:probe:5072`) : les deux ERROR au journal
+  (`column "updated_at" does not exist`, `permission denied for schema public`) sont **attendus** —
+  colonne absente, et la création doit être refusée ;
+- aucune requête annulée sous le rôle du siège sur la nuit.
+
+**Le fichier `D:\postgres\.tmp\seat-myia-ai-01-roo-extensions.env` a été supprimé le 24/12 à 06:33Z**
+(fichier nommé, suppression isolée), après vérification. Le siège supprime sa copie de l'ancien `.env`
+après relecture du post `pg-5072-pilote-bascule-20261224T0633Z`.
+
+**Reste** : second siège distant (po-2024 proposé par le pilote) pour prouver TLS et la règle publique,
+puis gestes 3 (plafond), 5 (retrait de `unified_store`), 6 (recréation du conteneur).
