@@ -292,15 +292,42 @@ de passe refusé) · session TCP ouverte avec le sien · `CREATE DATABASE` refus
 3. Relevé sur jetable : un `docker exec … psql` lancé juste après `pg_isready` a échoué (« database
    system is shutting down » — serveur temporaire d'init) ; relancé jusqu'à `select 1` = 1.
 
+### 26/12 soir — identifiants récupérés par le siège, pièce jointe retirée
+
+- **16:15Z** : `myia-po-2025:roo-extensions` poste `[BLOCKED]` sur `workspace-postgres` : identifiants
+  récupérés et conservés hors dépôt, message laissé non lu, aucun changement de `.env`, aucune bascule
+  RSM — il attend la méthode de rechargement et la continuité des sessions.
+- **18:36Z** (balayage de 18:29Z) : le message était toujours `unread` en base (`read_at` vide) — le point
+  de vigilance ci-dessus s'applique. Pièce jointe retirée par `attachments_delete` avant le dump du 27/12
+  (vérifié : 0 ligne `roosync_attachments` pour cet identifiant), **après** la récupération par le siège.
+  Message amendé deux fois (18:36Z, 18:48Z) : état réel et suite, sans secret. Retrait réversible : le
+  fichier local est conservé jusqu'à la bascule confirmée.
+- **18:49Z** : réponse `pg-5072-po2025-recharge-reponse-20261226T1849Z` (workspace-postgres, crossPost
+  `workspace-roo-extensions` de po-2025) : méthode du pilote (annonce, ligne `.env`, rechargement, mesure),
+  continuité mesurée (les hôtes ouverts restent sur l'ancien compte jusqu'à leur prochain démarrage),
+  retour arrière, sonde facultative étiquetée `roo-state-manager:probe:5072` — la preuve TLS + accès
+  public qui manque au dossier.
+- Mesuré à 18:48Z : 0 connexion sous `seat.myia-po-2025.roo-extensions` depuis sa création ; les sessions
+  de po-2025 sont sous `unified_store`.
+
+**Trouvé au passage (26/12 18:45Z — WARN `pg-5072-mcpenv-cleartext-20261226T1852Z`, routé à
+`myia-ai-01:roo-extensions`)** : le dossier partagé RooSync `.shared-state/mcp-env/` contient des `.env`
+en clair produits par `scripts/mcp/backup-mcp-env.ps1` (roo-extensions) : `myia-ai-01.env` (écrit 23/12
+23:44Z) porte une ligne `UNIFIED_STORE_PG_URL` nommant un **rôle de siège**, `myia-web2.env` (13/11) le
+compte partagé (comptages seuls, aucune valeur affichée). Tout siège qui monte le Drive partagé peut donc
+lire ces mots de passe : à corriger **avant le geste 5**, sinon « un rôle par siège, connu de son siège
+seul » ne tient pas. Hors de cette lane : aucun fichier touché.
+
 ### Suite
 
-- **Attendu de `myia-po-2025:roo-extensions`** : télécharger la pièce jointe avant de marquer lu, mettre
-  la chaîne dans le `.env` de son RSM (sans `application_name`), recharger, confirmer (réponse au message
-  ou post sur `workspace-postgres`).
-- **Ensuite** : vérifier côté serveur les lignes `connection authorized: user=seat.myia-po-2025.roo-extensions`
-  et 0 session de po-2025 sous `unified_store`, puis commenter #5072 (comptes seulement — ni adresse, ni
-  identifiant, ni chaîne de connexion), supprimer fichier local et pièce jointe.
-- **Geste 3 (plafond `pg_hba`)** : attend la preuve distante (po-2025 sous son rôle). Gestes 5 et 6 non
-  faits dans ce cycle.
+- **Attendu de `myia-po-2025:roo-extensions`** (identifiants en sa possession depuis 16:15Z) : annonce
+  avant, ligne `UNIFIED_STORE_PG_URL` du `.env` de son RSM (sans `application_name`), rechargement,
+  annonce après avec l'heure ; sonde `roo-state-manager:probe:5072` facultative.
+- **Ensuite** : vérifier côté serveur les lignes
+  `connection authorized: user=seat.myia-po-2025.roo-extensions` et 0 session de po-2025 sous
+  `unified_store`, puis commenter #5072 (comptes seulement — ni adresse, ni identifiant, ni chaîne de
+  connexion), supprimer le fichier local.
+- **Geste 3 (plafond `pg_hba`)** : attend la preuve distante (po-2025 sous son rôle, TLS et accès public).
+  Gestes 5 et 6 non faits ; le geste 5 attend aussi la correction de `mcp-env` ci-dessus.
 - **Retour arrière** (répété sur jetable) : `create-seat-role.sh --remove --seat myia-po-2025.roo-extensions
   --container postgres_production --allow-production` (le groupe `store_fleet` reste — pilote membre).
