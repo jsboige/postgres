@@ -176,3 +176,131 @@ puis gestes 3 (plafond), 5 (retrait de `unified_store`), 6 (recréation du conte
 sans hôte) passe par le socket local, dont la règle `local all all trust` n'est pas touchée par le plafond
 TCP — le geste 8 ne rendra donc pas le conteneur `unhealthy`. Rôles présents sur la production à 18:33Z :
 `store_admin`, `unified_store`, `store_fleet`, `seat.myia-ai-01.roo-extensions` (et les rôles internes).
+
+---
+
+## Second siège `myia-po-2025` — rôle créé le 26/12/2026 (09:17:47Z)
+
+### Décision et annonce
+
+- Lane `myia-ai-01:roo-extensions`, DM `ai01-rooext-5072-second-seat-20261226` (reçu 00:55Z, aussi posté
+  sur #5072 le 26/12 00:54Z) : second siège = **`myia-po-2025:roo-extensions`** (po-2024 reste écarté,
+  incident RDP — section du 24/12). Accepté par cette lane.
+- Annonce `pg-5072-second-seat-po2025-20261226T0748Z` (global, crossPost `myia-po-2025:roo-extensions`,
+  `ai-01:roo-extensions`, `workspace-postgres`), postée à **06:43Z** — l'identifiant porte `0748Z`, heure
+  locale lue au mauvais fuseau ; l'id est une clé d'idempotence, non renommé.
+- Cycle dédié (one-shot `327df816`), périmètre : rôle + remise des identifiants. **Non faits** : geste 3
+  (plafond `pg_hba`), geste 5 (retrait de `unified_store`), geste 6 (recréation du conteneur).
+
+### Répétition sur conteneur jetable
+
+Conteneur `pg-reh-seat2` (image `postgres:18-trixie`, port hôte **55452**), schéma de production restauré
+depuis `pg_dump --schema-only` (24 128 octets). Premier `pg_restore` refusé (`role "store_fleet" does not
+exist` : le dump porte les GRANT au groupe) → schéma réinitialisé, `store_fleet NOLOGIN` créé,
+`unified_store` ajouté au groupe, restauration rejouée (exit 0, 0 erreur, 11 tables / 3 séquences,
+44 GRANT de chaque côté).
+
+| Étape | Résultat |
+|---|---|
+| `--check --store-in <fichier jetable>` | exit 0 (sans `--store-in` : exit 1 « WOULD BE REFUSED, say where the password goes ») |
+| création (`--seat myia-po-2025.roo-extensions --container pg-reh-seat2`) | exit 0 — `CREATED … on pg-reh-seat2 at 2026-12-26T09:16:58Z`, toutes preuves PASS |
+| `--remove` | exit 0 |
+| `--remove-group` | exit 0 |
+
+Conteneur détruit (`docker rm -f -v pg-reh-seat2`), fichier de crédentials de répétition supprimé.
+
+**Piège de la commande** : `--seat` attend `<machine>.<workspace>` (le script préfixe `seat.` lui-même) —
+`--seat seat.myia-po-2025.roo-extensions` aurait créé le rôle `seat.seat.…`. Le cycle dédié l'écrivait
+avec le préfixe ; c'est `myia-po-2025.roo-extensions` qui a été passé.
+
+### `--check` puis geste sur la production
+
+- Avant : rôles `seat.myia-ai-01.roo-extensions`, `store_admin`, `store_fleet`, `unified_store` ;
+  sessions au relevé : pilote 4, `store_admin` 1, `unified_store` 61. `--check` → **exit 0**.
+- Geste :
+
+```
+bash myia_postgres/scripts/security/create-seat-role.sh \
+  --seat myia-po-2025.roo-extensions \
+  --store-in D:/postgres/.tmp/step2-po2025/seat-myia-po-2025-roo-extensions.env \
+  --container postgres_production --host-port 5433 --allow-production
+```
+
+**exit 0 — `CREATED | seat.myia-po-2025.roo-extensions on postgres_production at 2026-12-26T09:17:47Z`**
+(`access list of the cap: not concerned (no cap)`). Aucune coupure : création de rôle seulement.
+
+Preuves du script (toutes PASS) : `super=false`, `createdb=false`, `createrole=false`, `replication=false`,
+`bypassrls=false`, `login=true` · membre de `store_fleet` · chemin TCP protégé par mot de passe (faux mot
+de passe refusé) · session TCP ouverte avec le sien · `CREATE DATABASE` refusé · lecture de `conversations`
+· SELECT / INSERT / UPDATE / DELETE via `store_fleet`.
+
+### Parité mesurée avec le rôle du pilote (lecture seule, après création)
+
+| Contrôle | Résultat |
+|---|---|
+| tables, 7 droits × 11 tables, vs `seat.myia-ai-01.roo-extensions` | `tables_parity_diff = 0` ; 44 droits DML vrais ; TRUNCATE : 0 |
+| séquences | `seq_parity_diff = 0` |
+| fonctions | `func_parity_diff = 0` |
+| schéma `public` | po-2025 et ai-01 : USAGE oui / CREATE non |
+| base | CONNECT oui, TEMP oui, des deux côtés |
+| réglages par rôle | 0 ligne |
+| ACL par défaut nommées | 0 |
+| sessions | 0 sous `seat.myia-po-2025.roo-extensions` ; pilote 30, `store_admin` 1, `unified_store` 27 ; **0 session d'ai-01 sous `unified_store`** |
+
+### Remise des identifiants — canal privé, jamais dans un canal public
+
+- Aucun mécanisme de chiffrement n'est prévu par le dossier #5072 pour ce fichier (`ChiffrerFichiers.ps1`
+  et le dossier `Comptes` sont l'outillage propre de l'utilisateur, pas désigné ici) : non utilisés.
+- Fichier `D:\postgres\.tmp\step2-po2025\seat-myia-po-2025-roo-extensions.env` (291 octets, mode 600,
+  `PGUSER` + `PGPASSWORD` seuls, sans `application_name`, ignoré par git — `.gitignore:2:.tmp/`).
+- Envoyé par `roosync_messages send` à `myia-po-2025:roo-extensions` : id
+  **`pg-5072-po2025-creds-20261226T0919Z`** (09:19Z), priorité HIGH, **auto-destructible** (destruction à
+  la lecture par `myia-po-2025`, TTL 1 jour → expiration 27/12 09:19Z), pièce jointe
+  **`6dcf3409-299e-45c8-807c-97b43bb309ef`** (`seat-myia-po-2025-roo-extensions.env`, 291 octets). Le corps
+  du message ne contient aucun secret : quoi, comment (chaîne `postgres://seat.myia-po-2025.roo-extensions:<PGPASSWORD>@pg.myia.io:5432/unified_store?sslmode=require`,
+  sans paramètre `application_name`), télécharger **avant** de marquer lu, confirmer.
+- **Où vit la pièce jointe** : depuis #3151 §7.5.2 les pièces jointes RooSync sont **PG-primaires** — le
+  fichier n'est pas dans l'arbre GDrive (`.shared-state/attachments/` absent), il est dans la table
+  `roosync_attachments` du store (`id`, `filename`, `size=291`, `message_id`, `uploader=myia-ai-01:postgres`,
+  `payload`). Le destinataire la lit par `attachments_get` ; `seat.myia-po-2025.roo-extensions` a SELECT et
+  DELETE sur cette table.
+- **Exposition** : en clair dans le store partagé (comme tout message RooSync) jusqu'à lecture ou TTL.
+  Point de vigilance : le dump du 27/12 (02:33 locale) capturerait la ligne si le message n'était pas lu
+  d'ici là → au balayage du soir 26/12 (18:53Z), si le message est encore non lu, purger la pièce jointe
+  (`attachments_delete`) et supprimer le message, puis renvoyer quand le siège est réveillé.
+- **Après confirmation de réception par le siège** : supprimer le fichier local (fichier nommé) et la pièce
+  jointe (`attachments_delete`).
+
+### Contrôle « rien n'a changé ailleurs » (26/12 ~09:20Z)
+
+- 0 session d'ai-01 sous `unified_store` (mesuré ci-dessus) ; 0 session sous le nouveau rôle (personne n'a
+  encore basculé côté po-2025).
+- Conteneur `Up 2 days (healthy)` ; `localhost:5433` OPEN ; `pg.myia.io:5432` OPEN.
+- Backup du jour intact : 2 jambes, `unified_store-20261226.dump` 1 827 482 422 octets (1 742,8 Mio) sur
+  USB et sur GDrive.
+- Journal serveur depuis 09:17:00Z : uniquement les lignes attendues — 2 `FATAL: password authentication
+  failed` et 1 `ERROR: permission denied to create database` (preuves négatives du script) et les erreurs
+  de la lane (ci-dessous).
+
+### Erreurs de la lane au journal serveur pendant ce cycle
+
+1. `ERROR: missing FROM-clause entry for table "p"` (09:17:58Z) — requête de parité : alias de CTE `pv`
+   mais référence `p.p` ; lot arrêté par `ON_ERROR_STOP`, corrigé (`cross join privs pv` → `pv.p`) et
+   relancé. **Le linter `sql_precheck.py` ne voit pas les noms de colonnes ni les alias.**
+2. `ERROR: column "uuid" does not exist` sur `roosync_attachments` — la colonne s'appelle `id` ; requête
+   relancée.
+3. Relevé sur jetable : un `docker exec … psql` lancé juste après `pg_isready` a échoué (« database
+   system is shutting down » — serveur temporaire d'init) ; relancé jusqu'à `select 1` = 1.
+
+### Suite
+
+- **Attendu de `myia-po-2025:roo-extensions`** : télécharger la pièce jointe avant de marquer lu, mettre
+  la chaîne dans le `.env` de son RSM (sans `application_name`), recharger, confirmer (réponse au message
+  ou post sur `workspace-postgres`).
+- **Ensuite** : vérifier côté serveur les lignes `connection authorized: user=seat.myia-po-2025.roo-extensions`
+  et 0 session de po-2025 sous `unified_store`, puis commenter #5072 (comptes seulement — ni adresse, ni
+  identifiant, ni chaîne de connexion), supprimer fichier local et pièce jointe.
+- **Geste 3 (plafond `pg_hba`)** : attend la preuve distante (po-2025 sous son rôle). Gestes 5 et 6 non
+  faits dans ce cycle.
+- **Retour arrière** (répété sur jetable) : `create-seat-role.sh --remove --seat myia-po-2025.roo-extensions
+  --container postgres_production --allow-production` (le groupe `store_fleet` reste — pilote membre).
