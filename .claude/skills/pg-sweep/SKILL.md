@@ -126,6 +126,10 @@ Précédents : 12/06/2026 (SYSTEM ne voit pas G:, corrigé en principal interact
 
 Inbox (`roosync_messages`) : vérifier les HIGH pour pertinence lane AVANT de marquer lu (mentions flotte ≠ lane). **Marquer par identifiant**, jamais `bulk_mark_read` sur « tous les non-lus » : il traite aussi les messages arrivés depuis la liste (12/12 : deux messages arrivés entre-temps ont été marqués lus sans être lus). DM adressé à la lane → répondre (ACK). Le dashboard workspace (`workspace-postgres`) est le canal primaire : tout y passe ([INFO]/[WARN]/[ERROR]/[ASK]/[DONE]).
 
+**Lire ce dashboard en début de cycle, avant tout geste** — pas seulement avant le `[DONE]`. Un cycle dédié laisse des points de vigilance (« au balayage du soir, si … alors retirer ») ; un post d'un autre siège entre-temps peut avoir changé l'état. Mesuré 26/12 : le point disait « retirer la pièce jointe des identifiants si le message est encore non lu » ; en base le message était bien non lu, mais `myia-po-2025:roo-extensions` avait posté à 16:15Z qu'il avait récupéré le fichier sans marquer le message lu. J'ai retiré la pièce jointe (sans conséquence : déjà récupérée) puis écrit un message de rechange devenu faux, corrigé après lecture du tableau de bord. **« Non lu en base » ne dit pas « non reçu » : lire le tableau de bord d'abord, la base ensuite.**
+
+Un tableau de bord au-dessus de son seuil de condensation lance une passe détachée qui tient le verrou : l'`append` suivant passe, mais tant qu'elle est en vol le plafond dur (51 200 o) n'est pas reculé — mesurer le brouillon et relire `totalLength` avant de poster un `[DONE]` de 2,5 Ko.
+
 ## 6. Clôture
 
 1. Synthèse **[DONE]** sur workspace-postgres (condensation auto OK) : counts + staleness, état backup (2 jambes), disques, incidents/escalades en attente.
