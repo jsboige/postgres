@@ -80,7 +80,7 @@ preuve échouée (non déclenchée).
 
 ## Remise du mot de passe (jamais dans un canal)
 
-Fichier neuf **`D:\postgres\.tmp\seat-myia-ai-01-roo-extensions.env`** (289 octets, mode 600,
+Fichier neuf **`D:\postgres\.tmp\seat-myia-ai-01-roo-extensions.env`** (289 octets, mode 600 demandé — sans effet sur ce montage, voir « 27/12 soir »,
 `PGUSER` + `PGPASSWORD` seuls, sans `application_name`, ignoré par git, hors dépôt au sens des commits).
 Chemin transmis à roo-extensions par le post `pg-5072-pilote-role-20261223T2006Z` (global + crossPost
 workspace-roo-extensions et workspace-postgres) — **le chemin seul, jamais la valeur**.
@@ -251,7 +251,7 @@ de passe refusé) · session TCP ouverte avec le sien · `CREATE DATABASE` refus
 
 - Aucun mécanisme de chiffrement n'est prévu par le dossier #5072 pour ce fichier (`ChiffrerFichiers.ps1`
   et le dossier `Comptes` sont l'outillage propre de l'utilisateur, pas désigné ici) : non utilisés.
-- Fichier `D:\postgres\.tmp\step2-po2025\seat-myia-po-2025-roo-extensions.env` (291 octets, mode 600,
+- Fichier `D:\postgres\.tmp\step2-po2025\seat-myia-po-2025-roo-extensions.env` (291 octets, mode 600 demandé — sans effet sur ce montage, voir « 27/12 soir »,
   `PGUSER` + `PGPASSWORD` seuls, sans `application_name`, ignoré par git — `.gitignore:2:.tmp/`).
 - Envoyé par `roosync_messages send` à `myia-po-2025:roo-extensions` : id
   **`pg-5072-po2025-creds-20261226T0919Z`** (09:19Z), priorité HIGH, **auto-destructible** (destruction à
@@ -366,3 +366,121 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
 - **Rien d'autre n'a changé** : aucune annonce de bascule de po-2025 (0 connexion sous son rôle de siège
   sur la fenêtre de 12 h ; 12 662 sous `unified_store` avec son étiquette) ; le message privé reste
   « non lu » en base, sa pièce jointe est purgée, sa durée de vie d'un jour expire à 09:19Z.
+
+## 27/12 soir — outil de réémission écrit et répété ; le fil roo-extensions#5845 attend web2
+
+### Le fil #5845
+
+- **DM `ai01-postgres-5845-window-20261227`** de `myia-ai-01:roo-extensions` (10:28Z) : PR roo-extensions#5849
+  fusionnée (10:20:37Z, `df31eff0`), script corrigé exécuté sur ai-01 à 10:20:48Z ; **web2 reste** —
+  « attends sa réponse sur #5845 avant de réémettre ». Créneaux proposés : aujourd'hui à partir de
+  19:30Z, sinon 23:30Z, sinon 28/12 09:30Z. La valeur part sur le canal privé au début du créneau,
+  durée de vie 2 h ; leur côté publie un build pour que les hôtes ouverts relisent `.env`, vérifie par
+  une lecture PostgreSQL et répond sur #5845.
+- **ACK posté** (`pg-5845-window-ack-20261227T1836Z`) : conditions tenues, créneaux acceptés sur le
+  principe, outil en écriture et répétition, un tir unique armé dans ma session au moment où la réponse
+  de web2 arrive ; si une condition manque, la fenêtre glisse et je l'écris dans le fil.
+- **#5845 relu à 19:56Z** : `OPEN`, 8 commentaires, le dernier est celui d'ai-01 (10:28:14Z) —
+  **aucune réponse de web2**. Le créneau de 19:30Z glisse ; rien fait sur la production.
+
+### L'outil — `myia_postgres/scripts/security/rotate-seat-role-password.sh` (`d980e91`)
+
+- `--seat <machine>.<workspace> --store-in PATH [--check] [--container NAME] [--db NAME] [--allow-production]`.
+  Fait une seule chose : `ALTER ROLE "seat.<machine>.<workspace>" WITH PASSWORD '…'` (rôle vérifié au
+  préalable : `super=false createdb=false createrole=false replication=false bypassrls=false login=true`,
+  membre de `store_fleet`). Mot de passe de 32 octets tirés dans le conteneur (`/dev/urandom`), écrit
+  d'abord dans `PATH.pending` (umask 077) **avant** d'être en vigueur, renommé sur `PATH` à la fin ;
+  jamais affiché (`--print-password` refusé).
+- **Verrous** : `--check` en lecture seule ; `--allow-production` exigé sur `postgres_production` (refus
+  avant la première instruction) ; `--store-in` obligatoire, jamais `myia_postgres/.env`, jamais un
+  fichier qui nomme un autre rôle, jamais un `.pending` existant, dossier existant, fichier ignoré par
+  git si dans un dépôt (le `.pending` aussi).
+- **Preuves** : chemin TCP choisi par mesure (mot de passe faux → `password authentication failed` ; un
+  chemin `trust` est écarté) ; le nouveau mot de passe ouvre une session avec les droits du rôle et lit
+  une table réelle ; l'ancienne valeur, quand la lane la détient, est prouvée refusée.
+- **Codes** : 0 rotation prouvée et remise ; 1 `--check` refuserait ; 2 usage ; 3 refusé, ou échec
+  prouvé **hors vigueur** (`.pending` retiré) ; 4 posé (ou peut-être) non remis (`.pending` conservé) ;
+  5 posé et prouvé mais preuve de droits en échec ou remise ratée (`.pending` conservé) ; 6 remis mais
+  l'ancienne valeur acceptée encore ; 130 interrompu (la ligne dit si la valeur est en vigueur et où
+  elle est). 6 n'est pas exerçable : un `ALTER ROLE` réussi change la valeur.
+- **Deux corrections venues de la répétition** : (1) l'échec de l'appel qui porte le changement est
+  tranché par le **serveur** (sonde du nouveau mot de passe sur TCP), plus par le seul code de sortie du
+  client — un appel coupé ou une connexion perdue après l'`ALTER` laissait croire « FAILED » et
+  supprimait le seul exemplaire de la valeur en vigueur ; (2) chaque appel qui attend le serveur est
+  borné (`timeout` 60 s pour l'`ALTER`, 30 s par essai de preuve) — un signal n'est servi qu'à la fin
+  de l'appel en cours (mesuré : 121 s de retard avec une preuve bloquée).
+
+### Répétition sur conteneur jetable (`pg-reh-rotate`, détruit depuis)
+
+`postgres:18-trixie`, schéma de production seul (dump `--schema-only` : 11 tables, 3 séquences,
+11 × 4 droits DML à `store_fleet` et autant à `unified_store`, 1 fonction), `store_admin` superutilisateur,
+`store_fleet` et `unified_store`, rôle `seat.myia-ai-01.roo-extensions` créé par `create-seat-role.sh`
+(18:48:20Z, exit 0). Contrôles :
+
+| # | Cas | Attendu | Mesuré |
+|---|---|---|---|
+| T1 | `--check` jetable, destination neuve | 0 | exit 0, « would act » |
+| T2a-h | verrous : préfixe `seat.` · pas de `--store-in` · rôle absent · fichier d'un autre rôle · `.env` compose · non ignoré par git · dossier absent · `.pending` existant | 2 · 1 · 1 · 1 · 1 · 1 · 1 · 1 | conformes |
+| T2i | production sans `--allow-production` (sans `--store-in` : deux filets) | 3, rien touché | exit 3 |
+| T3 | rotation pendant qu'une session tourne sous l'ancienne valeur (`pg_sleep(30)`) | 0, session intacte | exit 0 ; 1 session avant, 1 après ; la session a fini normalement ; ancienne valeur REFUSÉE ensuite, nouvelle acceptée |
+| T4 | re-rotation depuis le fichier existant | 0 | exit 0, « the previous password is refused over TCP » |
+| T5 | droit retiré (`revoke select … from store_fleet`) | 5, `.pending` gardé | exit 5, `STMT-ERROR … permission denied for table conversations` ; droits rendus (11 × 4 recomptés), relance exit 0 |
+| T6 | affichage de `create-seat-role.sh` après correction | — | exit 0, mode lu 644 + NOTE |
+| T7 | nom de rôle avec tiret | 0 | exit 0 |
+| T8 | TLS allumé (`ssl=on`, certificat de l'image, `host all all all scram-sha-256`) | 0 | `--check` : valeur acceptée `tls` ; rotation exit 0, `AUTH-OK … tls` |
+| T9 | passerelle : l'`ALTER` échoue, jamais appliqué | 3 | exit 3, raison mesurée (refusé sur TCP), `.pending` retiré |
+| T10 | passerelle : l'`ALTER` passe, les preuves échouent | 4 | exit 4, `.pending` gardé, valeur en vigueur vérifiée à part, destination restée périmée |
+| T11 | `TERM` pendant une preuve bloquée | 130 | exit 130 — mais servi **121 s** plus tard : d'où les bornes de temps |
+| T12 | passerelle : `ALTER` appliqué puis connexion perdue | 4, « IS in force » | exit 4, « but the new password IS in force (proven over TCP) », `.pending` gardé |
+| T13 | `TERM` pendant un `ALTER` bloqué jamais appliqué | 130, hors vigueur | exit 130 à 60 s, « NOT in force. The pending file was removed » |
+| T14 | `TERM` pendant un appel bloqué après `ALTER` appliqué | 130, en vigueur | exit 130 à 60 s, « IS in force (proven over TCP) », `.pending` gardé |
+| T15 / T17 | chemin nominal après corrections | 0 | exit 0 |
+| T16 | preuve bloquée | bornée | 3 essais coupés à 30 s → exit 4 à 95 s, `.pending` gardé |
+
+- **Aucune fuite** : 0 occurrence des 4 valeurs stockées dans le journal serveur du jetable ; 0 ligne
+  `STATEMENT: … ALTER ROLE "seat…` (le `log_statement=none` du serveur et les deux `SET` de la session
+  qui porte l'`ALTER`).
+- La passerelle de répétition était un `docker` de PATH qui n'altérait qu'un seul appel (l'`ALTER` ou
+  les preuves), jamais le serveur.
+
+### `--check` sur la production (lecture seule, 19:17:42Z)
+
+- Exit 0 : rôle conforme (`super=false … login=true`), membre de `store_fleet`, réglages
+  `log_statement=none min_duration=-1 encryption=scram-sha-256`, chemin propre (adresse du conteneur)
+  protégé par mot de passe, **25 sessions ouvertes** sous le rôle (une rotation n'en coupe aucune),
+  destination `D:\postgres\.tmp\step2-ai01-reissue\seat-myia-ai-01-roo-extensions.env` (dossier vide
+  créé, ignoré par git), aucune valeur précédente détenue par la lane.
+- **Le journal de production a reçu 2 lignes `FATAL: password authentication failed for user
+  "seat.myia-ai-01.roo-extensions"` à 19:17:42.275Z et .279Z** (pid 13102, 13103) : la sonde de ce
+  `--check`. Au balayage suivant, les retrancher.
+- **Mesuré — `sslmode=prefer` et un mot de passe refusé sur un serveur TLS = deux connexions** : la
+  première sur TLS, la seconde en clair (repli de `prefer` ; prouvé sur le jetable avec un `pg_hba`
+  `hostssl … scram-sha-256` + `host … reject` : second refus « no encryption »). `require` et `disable`
+  en ouvrent une ; un mot de passe valide en ouvre une, sur TLS. Conséquence : chaque refus d'un client
+  attardé en `prefer` = 2 lignes FATAL ; `--check` = 2 lignes.
+- Le `--check` de production ci-dessus a été fait avec la version de l'outil d'avant les corrections
+  T11–T16 ; il sera relu au cycle de réémission, avant le geste.
+
+### Mesuré — `chmod 600` est sans effet sur `D:` (correction dans les deux outils, `cc58b3a`)
+
+- Git Bash monte NTFS en `noacl` (`mount` : `/d … binary,noacl`) : `umask 077` + `chmod 600` laissent le
+  mode **644** (lu par `stat -c '%a'` ; `chmod 400` ne change que l'attribut lecture seule). La
+  protection réelle est l'ACL NTFS héritée du dossier : `Administrateurs:(F)`, `Système:(F)`,
+  `Utilisateurs authentifiés:(M)`, `BUILTIN\Utilisateurs:(RX)` — sur `.tmp`, `.tmp\step2-po2025` et donc
+  sur les fichiers d'identifiants et sur `myia_postgres\.env`. Deux comptes locaux actifs : `MYIA`,
+  `maint-admin` (dernière ouverture 15/12).
+- `create-seat-role.sh` affirmait « mode 600 » : il lit désormais le mode et le nomme dans une NOTE ;
+  `rotate-seat-role-password.sh` fait de même. Les lignes « mode 600 » des 23/12 et 26/12 ci-dessus sont
+  corrigées par cette note.
+- **Suite non faite** : restreindre l'ACL des dossiers `.tmp\step2-*` (et, si l'utilisateur le veut, des
+  `.env` du workspace) — geste ACL, donc dry-run posté avant.
+
+### Suite — cycle de réémission
+
+- **Quand web2 a répondu sur #5845** : cycle dédié — `--check` production avec l'outil final, annonce,
+  DM « fenêtre ouverte » à `myia-ai-01:roo-extensions`, rotation `--allow-production` vers
+  `D:\postgres\.tmp\step2-ai01-reissue\seat-myia-ai-01-roo-extensions.env`, remise par DM avec pièce
+  jointe TTL 2 h, leur rechargement/build, lignes `connection authorized: user=seat.myia-ai-01.roo-extensions`
+  et refus attendus des clients attardés ; **pièce jointe retirée dès la confirmation** et vérifiée
+  absente de `roosync_attachments` avant tout dump (créneau 23:30Z : avant 01:15Z) puis sur le dump.
+- Créneaux : 23:30Z ce soir (tir unique armé dans ma session pour relire #5845), sinon 28/12 09:30Z.
