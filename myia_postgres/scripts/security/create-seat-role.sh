@@ -67,10 +67,15 @@
 #
 # Where the password goes - never to a dashboard, an issue, a message, a log, nor to the
 # standard output:
-#   --store-in PATH      written to a NEW file (mode 600): PGUSER and PGPASSWORD. PATH must not
+#   --store-in PATH      written to a NEW file: PGUSER and PGPASSWORD. PATH must not
 #                        exist, must be ignored by git when it is inside a repository, and must
 #                        NOT be the file docker compose reads (myia_postgres/.env): every key of
 #                        that file is injected into the database container's environment.
+#                        The file is created under umask 077 and chmod 600 is asked for; its
+#                        mode is then READ BACK and printed, never assumed (measured 2026-12-27:
+#                        Git Bash mounts NTFS with noacl, so chmod changes nothing there - the
+#                        line then names it, and what protects the file is the NTFS permissions
+#                        it inherits from its directory).
 #                        The same content is written FIRST to PATH.pending (the same directory,
 #                        the same protections) and renamed over PATH at the end: a run that dies
 #                        between the two leaves the credentials in PATH.pending, which the line
@@ -587,7 +592,8 @@ if ! ( umask 077; printf '# Seat credentials for the unified conversation store 
   echo "STOP | the password could not be written to $PENDING as expected: no seat role was created"
   PENDING=""; stop_undone "the password had nowhere to go"
 fi
-echo "INFO | the pending file $PENDING holds the password of this run (mode 600): it is renamed over $STORE_IN at the end, or removed if the run is undone"
+MODE="$(stat -c '%a' "$PENDING" 2>/dev/null)"; MODE="${MODE:-unknown}"
+echo "INFO | the pending file $PENDING holds the password of this run (umask 077 applied, mode read back: $MODE): it is renamed over $STORE_IN at the end, or removed if the run is undone"
 # The statement carries a password: the server must not log it, whatever its setting. If the
 # statement FAILS, the server logs its text (log_min_error_statement) - but a password of a
 # statement that failed is in force nowhere.
@@ -701,7 +707,9 @@ if ! mv -f "$PENDING" "$STORE_IN" 2>/dev/null || ! grep -qE "^PGPASSWORD=$pw\$" 
 fi
 PENDING=""
 chmod 600 "$STORE_IN" 2>/dev/null
-echo "PASS | handed over | $STORE_IN holds PGUSER and PGPASSWORD for $ROLE (new file, mode 600, $IGNORED)"
+MODE="$(stat -c '%a' "$STORE_IN" 2>/dev/null)"; MODE="${MODE:-unknown}"
+echo "PASS | handed over | $STORE_IN holds PGUSER and PGPASSWORD for $ROLE (new file, mode read back: $MODE, $IGNORED)"
+[ "$MODE" = "600" ] || echo "NOTE | chmod 600 was asked for $STORE_IN and the filesystem reports mode $MODE: it ignores chmod (Git Bash mounts NTFS with noacl). The file keeps the NTFS permissions inherited from its directory - read them with: icacls <its directory>"
 unset pw
 echo "CREATED | $ROLE on $CONTAINER at $(date -u +%Y-%m-%dT%H:%M:%SZ) | access list of the cap: $([ "$LISTED" = "1" ] && echo "on it" || echo "not concerned (no cap)")"
 echo "INFO | to take this seat back: bash $HERE/create-seat-role.sh --remove --seat $SEAT --container $CONTAINER$( [ "$CONTAINER" = "postgres_production" ] && echo " --allow-production" )"
