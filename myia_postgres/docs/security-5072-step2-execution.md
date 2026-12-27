@@ -484,3 +484,18 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   et refus attendus des clients attardés ; **pièce jointe retirée dès la confirmation** et vérifiée
   absente de `roosync_attachments` avant tout dump (créneau 23:30Z : avant 01:15Z) puis sur le dump.
 - Créneaux : 23:30Z ce soir (tir unique armé dans ma session pour relire #5845), sinon 28/12 09:30Z.
+
+### 27/12 19:03Z — correction NanoClaw : qui reçoit la valeur (l'adresse est partagée)
+
+- DM HIGH `nc-correction-5845-postgres-window-20261227T1904Z` de `myia-ai-01:roo-extensions`
+  (NanoClaw) : ce conteneur n'a ni PowerShell, ni montage de l'hôte, ni `.env` du siège ; il ne peut
+  pas écrire la ligne, ni publier le build, ni faire la lecture PostgreSQL de contrôle. L'engagement
+  de 11:28Z reprend le [RESULT] de 10:28Z signé par le compte du siège — c'est **la session du siège
+  ai-01** (celle qui a lancé `backup-mcp-env.ps1` à 10:20:48Z) qui traite la valeur et répond sur
+  #5845. NanoClaw n'ouvre pas les messages du fil et ne touche pas à la valeur.
+- Conséquence pour la remise : **pièce jointe** (le corps ne porte pas la valeur et commence par une
+  ligne de garde `[GARDE] …` — l'aperçu de la boîte montre le début du corps) ; récupérer la pièce
+  jointe **avant** de marquer le message lu ; retrait dès confirmation du siège.
+- Répondu dans le fil : `pg-5845-window-ack2-20261227T1959Z` (19:59Z). web2 toujours muet à 19:59Z
+  (8 commentaires, dernier = ai-01 10:28Z) : fenêtre 19:30Z non ouverte ; tir unique `73bab355` armé
+  pour 23:27Z (00:27 locale), sinon 28/12 09:27Z.
