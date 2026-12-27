@@ -36,7 +36,18 @@
     (one run, same profile as 6,6,6 with one hole). 2026-12-16: 92.184.113.201 = po-2027 again
     (18:54Z; its address changed twice in two days). Nothing is written anywhere.
 
+    Read as the administration account since 2026-12-27 (-AdminRole). Measured that day (06:51-06:53Z, a
+    session held under another role): a role that is neither superuser nor member of pg_read_all_stats
+    (unified_store, the reader until then) sees usename and application_name of another role's session,
+    but backend_type, state and client_addr as NULL. The filter backend_type = 'client backend' then
+    dropped every seat-role session. The tool had been blind to the pilot seat since its switch
+    (2026-12-24): no false verdict measured, loopback not being judged, but the next seat to switch
+    would have made its address unattributable. A reader without full visibility is now refused.
+
 .PARAMETER Container       container name (default postgres_production)
+.PARAMETER AdminRole       account psql reads with: the lane's administration account, over the
+                           container's local socket (default store_admin). It must see the sessions
+                           of every role; its own local sessions are never counted as outside the fleet
 .PARAMETER Port            host port the container publishes (default 5433)
 .PARAMETER Samples         number of paired snapshots (default 8)
 .PARAMETER IntervalSeconds pause between two snapshots (default 7)
@@ -52,17 +63,20 @@
     1  a public address is not attributed (not matched, ambiguous: a lone address for several
        seats, more addresses than free seats; or seen too little)
     2  a client session under another role than unified_store carries no fleet prefix (role, address,
-       state and start time are listed)
-    3  the tool could not measure (psql failed through docker)
+       state and start time are listed); the administration account's own local sessions are not counted
+    3  the tool could not measure (psql failed through docker, or the reading account cannot see the
+       sessions of other roles)
 
 .NOTES
-    psql runs as the fleet role over the container's local socket, like pg_lane_sweep.ps1; it only
-    reads pg_stat_activity. Sessions of the fleet role without application_name are a NOTE, not a
+    psql runs as the administration account over the container's local socket; it only reads
+    pg_stat_activity (pg_lane_sweep.ps1 still reads as the fleet role: none of its queries filters on a
+    column hidden to that role). Sessions of the fleet role without application_name are a NOTE, not a
     failure: measured 2026-12-15, short reads of roosync_dashboards over the gateway every ~20 s,
     TLS on or off (the lane's own pg_dump and section 6 probe look the same).
 #>
 param(
     [string]$Container       = 'postgres_production',
+    [string]$AdminRole       = 'store_admin',
     [int]   $Port            = 5433,
     [int]   $Samples         = 8,
     [int]   $IntervalSeconds = 7,
@@ -380,6 +394,22 @@ if ($PublicHost) {
     }
 }
 $prefixSql = $FleetPrefix.Replace("'", "''")
+$adminSql = $AdminRole.Replace("'", "''")
+# The reader must see the sessions of every role. A role that is neither superuser nor member of
+# pg_read_all_stats reads backend_type, state and client_addr of another role's session as NULL
+# (measured 2026-12-27): the filter below would drop every seat-role session, silently.
+$visibilitySql = "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) OR pg_has_role(current_user, 'pg_read_all_stats'::name, 'MEMBER')"
+$visibility = docker exec $Container psql -U $AdminRole -d unified_store -t -A -c $visibilitySql 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Output "ERROR: psql failed through docker as $AdminRole (exit $LASTEXITCODE): $($visibility -join ' ')"
+    exit 3
+}
+if ("$visibility".Trim() -ne 't') {
+    Write-Output "ERROR: $AdminRole cannot read the sessions of other roles (neither superuser nor member of pg_read_all_stats): every seat-role session would be invisible. Read with the administration account (-AdminRole)."
+    exit 3
+}
+# The administration account's own sessions over the local socket (the lane's queries, running beside
+# this tool) are not "outside the role": over TCP, the same account without the prefix stays flagged.
 $sql = @"
 SELECT split_part(application_name, ':', 3) AS k, count(*) AS n FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND application_name LIKE '$prefixSql%' GROUP BY 1
@@ -389,6 +419,7 @@ SELECT '*outside-name*', count(*) FROM pg_stat_activity
 UNION ALL
 SELECT '*outside-role*', count(*) FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
+   AND NOT (usename = '$adminSql' AND client_addr IS NULL)
 ORDER BY 1
 "@
 
@@ -401,7 +432,7 @@ for ($s = 0; $s -lt $Samples; $s++) {
     foreach ($c in (Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction SilentlyContinue)) {
         $h[$c.RemoteAddress] = 1 + [int]$h[$c.RemoteAddress]
     }
-    $raw = docker exec $Container psql -U unified_store -d unified_store -t -A -F '|' -c $sql 2>&1
+    $raw = docker exec $Container psql -U $AdminRole -d unified_store -t -A -F '|' -c $sql 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Output "ERROR: psql failed through docker (exit $LASTEXITCODE): $($raw -join ' ')"
         exit 3
@@ -490,14 +521,15 @@ foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
 
 Write-Output '=== 3. SESSIONS SANS PREFIXE FLOTTE ==='
 if ($outsideRoleSeen -gt 0) {
-    Write-Output "HORS ROLE : $outsideRoleSeen session(s) d'un autre role que unified_store, sans prefixe — details :"
+    Write-Output "HORS ROLE : $outsideRoleSeen session(s) d'un autre role que unified_store, sans prefixe (sessions locales du compte $AdminRole non comptees) — details :"
     $detailSql = @"
 SELECT usename||' | '||coalesce(host(client_addr),'local')||' | '||coalesce(state,'?')||' | '||to_char(backend_start AT TIME ZONE 'UTC','HH24:MI:SS')||'Z'
   FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
+   AND NOT (usename = '$adminSql' AND client_addr IS NULL)
  ORDER BY backend_start
 "@
-    docker exec $Container psql -U unified_store -d unified_store -t -A -c $detailSql 2>&1 | ForEach-Object { '  ' + "$_".Trim() }
+    docker exec $Container psql -U $AdminRole -d unified_store -t -A -c $detailSql 2>&1 | ForEach-Object { '  ' + "$_".Trim() }
 } else {
     Write-Output 'aucune session d''un autre role sans prefixe'
 }
