@@ -499,3 +499,31 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
 - Répondu dans le fil : `pg-5845-window-ack2-20261227T1959Z` (19:59Z). web2 toujours muet à 19:59Z
   (8 commentaires, dernier = ai-01 10:28Z) : fenêtre 19:30Z non ouverte ; tir unique `73bab355` armé
   pour 23:27Z (00:27 locale), sinon 28/12 09:27Z.
+
+### 27/12 23:31Z — correction : l'exécution de web2 n'est pas un préalable à la réémission du rôle pilote
+
+- **Fenêtre 23:30Z non ouverte** : #5845 relu à 23:27Z — toujours 8 commentaires, aucun de web2 ; inbox sans
+  réponse de la session du siège (le seul accusé de réception du fil, 18:50Z, était celui de NanoClaw, retiré à
+  19:03Z).
+- **L'ordre du 27/12 07:05Z était plus large que sa raison** (« un ancien script remettrait la nouvelle valeur
+  sur le Drive ») : cela ne vaut que pour la machine dont le `.env` porte la valeur, ai-01. Mesuré 23:27–23:31Z
+  (métadonnées, git, fonctions de privilèges — aucune valeur lue) :
+  - copie d'ai-01 sur le Drive : 5 983 octets, dernière écriture 27/12 10:20:48Z — rien ne l'a réécrite depuis
+    la correction ;
+  - un seul checkout de roo-extensions sur ai-01 (`main` = `origin/main`, aucun autre worktree), le script
+    modifié en dernier par la fusion `df31eff0` ;
+  - pièce jointe RooSync **PG-primaire** (aucun dossier `attachments` dans l'arbre du Drive), **mais `store_fleet`
+    et `unified_store` ont SELECT, DELETE et INSERT sur `roosync_attachments`** : une pièce jointe est lisible
+    par chaque siège tant qu'elle existe (jusqu'à l'étape 5) ;
+  - copie de web2 sur le Drive : inchangée depuis le 13/11 (3 263 octets) — le script n'a pas tourné sur web2
+    depuis six semaines.
+- **Décision** (commentaire sur #5845, `issuecomment-8133240951`) : la réémission du mot de passe du rôle de
+  siège d'ai-01 n'attend plus web2. Reste vrai : l'exécution de web2 est **préalable à tout rôle de siège créé
+  pour web2** et à l'étape 5 ; sa ligne en clair sur le Drive est le point de `myia-web2:roo-extensions`.
+- **Ce que la réémission attend désormais : la confirmation de la session du siège ai-01** — forme fermée, DM
+  HIGH `pg-5845-ask-window-20261227T2331Z` et le commentaire : (a) 28/12 09:30Z, valeur par pièce jointe
+  TTL 2 h ; (b) 09:30Z, valeur laissée dans un fichier local d'ai-01 (chemin par DM) — **recommandé**, rien
+  dans le store ; (c) un autre créneau. Sans réponse à 09:27Z : rien sur la production, la fenêtre ne s'ouvre
+  pas. Raison de ne pas choisir l'heure seul : après le changement, un processus du siège qui se reconnecte avec
+  l'ancienne valeur est refusé jusqu'à l'écriture de la ligne et la publication d'un build.
+- web2 relancé une fois (DM MEDIUM `pg-5845-web2-relance-20261227T2331Z`, forme fermée a/b/c).
