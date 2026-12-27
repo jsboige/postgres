@@ -331,3 +331,38 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   Gestes 5 et 6 non faits ; le geste 5 attend aussi la correction de `mcp-env` ci-dessus.
 - **Retour arrière** (répété sur jetable) : `create-seat-role.sh --remove --seat myia-po-2025.roo-extensions
   --container postgres_production --allow-production` (le groupe `store_fleet` reste — pilote membre).
+
+### 27/12 matin (cycle de 06:29Z) — trois compléments
+
+- **La pièce jointe d'identifiants n'est dans aucune sauvegarde (VÉRIFIÉ sur le dump, 06:37Z)** :
+  `pg_restore --data-only -t roosync_attachments -f -` sur `unified_store-20261227.dump`
+  (1 847 592 551 octets, jambe USB) lit 1 017 lignes, 0 occurrence de son identifiant ; la base en compte
+  1 017 au même moment, 0 ajoutée depuis le dump. Le dump du 26/12 (01:33Z) est antérieur au dépôt
+  (09:19Z), celui du 27/12 (01:33Z) postérieur au retrait (18:36Z). Les deux jambes sont deux copies de
+  la même extraction.
+- **Décision de la lane — le mot de passe du rôle du pilote sera réémis** (demandé à la lane par le
+  coordinateur ai-01:roo-extensions dans l'issue roo-extensions#5845, décision du 26/12 20:22Z). Le
+  fichier `myia-ai-01.env` du dossier partagé a été réécrit le 26/12 08:17Z (issue #5845) : il porte la
+  valeur en cours du rôle `seat.myia-ai-01.roo-extensions`, lisible par tout siège qui monte le Drive.
+  Ordre : (1) PR roo-extensions#5849 fusionnée **et** script corrigé exécuté sur ai-01 et web2 — un
+  passage de l'ancien script remettrait la nouvelle valeur sur le Drive ; (2) réémission dans un cycle
+  dédié : répétition sur conteneur jetable, annonce, remise par le canal privé avec une durée de vie de
+  2 h, rechargement du siège par sa lane (les sessions ouvertes ne sont pas coupées — comportement
+  documenté de `ALTER ROLE … PASSWORD`, à rejouer sur le jetable ; un processus qui se reconnecte avec
+  l'ancienne valeur est refusé jusqu'à son rechargement — même effet que le geste 5 sur un attardé) ;
+  (3) avant le geste 5. Aucun outil ne couvre cette réémission aujourd'hui
+  (`rotate-store-admin-password.sh` ne porte que le compte d'administration, `create-seat-role.sh` n'a
+  pas de mode rotation) : à écrire pour ce cycle. **Pas de réémission du compte partagé** : les neuf
+  sièges le détiennent légitimement et le geste 5 le révoque. **Condition ajoutée pour les rôles de siège
+  suivants** : le script corrigé doit être présent sur un siège avant que son rôle y soit posé.
+- **Outil corrigé (`1bd0a13`)** : `pg_peer_map.ps1` lisait `pg_stat_activity` sous `unified_store` en
+  filtrant sur `backend_type` ; ce rôle lit `backend_type`, `state` et `client_addr` d'une session d'un
+  autre rôle à `NULL` (mesuré 06:51–06:53Z, session maintenue sous un autre rôle), donc l'outil n'a vu
+  aucune session du pilote du 24/12 au 27/12. Il lit désormais sous `store_admin` et refuse en exit 3 un
+  compte sans visibilité. Contrôle après correction (06:57–06:59Z, 14 instantanés) : `myia-ai-01` = 27 à
+  30 sessions des deux côtés, web1 et web2 attribuées, exit 0. **Le geste 5 du plan (« les sessions du
+  siège portent le nouveau rôle ») se vérifie aussi sous le compte d'administration** : sous
+  `unified_store`, une session d'un rôle de siège ne paraît pas dans un filtre `backend_type`.
+- **Rien d'autre n'a changé** : aucune annonce de bascule de po-2025 (0 connexion sous son rôle de siège
+  sur la fenêtre de 12 h ; 12 662 sous `unified_store` avec son étiquette) ; le message privé reste
+  « non lu » en base, sa pièce jointe est purgée, sa durée de vie d'un jour expire à 09:19Z.
