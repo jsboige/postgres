@@ -591,3 +591,23 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   (plafond `pg_hba`, attend po-2025 sous son rôle), le geste 5 (retrait de `unified_store`) et le geste 6
   (recréation). **Aucun geste serveur.**
 - **Preuves** : #5845 `issuecomment-8141601871`, #5072 `issuecomment-8141602336`, ce commit.
+
+### 28/12 18:30Z — les sessions du rôle de siège d'ai-01 ne portent pas d'étiquette (à compter pour la preuve du geste 5)
+
+- Mesuré sur le journal serveur (fenêtre 06:29:00Z → 18:29:30Z, 304 728 lignes) : **23 941 autorisations** sous
+  `seat.myia-ai-01.roo-extensions`, dont **16 933 étiquetées** (`application_name=roo-state-manager:…`) et
+  **7 008 sans étiquette** — **aucune en TLS**, à plat toute la journée (~9,5/min, de 523 à 614 par heure). Ce sont
+  les lectures courtes du lecteur de tableaux de bord du siège, qui tourne sous son propre rôle depuis la bascule
+  du 24/12 : même comportement que le « hors nom » connu sous `unified_store` sur les autres sièges.
+- Conséquence pour la preuve du geste 5 (« les sessions du siège portent le nouveau rôle ») : c'est le **rôle** qui
+  les nomme, pas l'étiquette — la preuve se fait sur `usename`. Mesuré au cycle de 18:29Z : 3 sessions sous le rôle
+  de siège d'ai-01, **0 session ai-01 sous `unified_store`**.
+- **Outil corrigé le 28/12** : `pg_peer_map.ps1` classait toute session d'un rôle de siège sans étiquette en
+  « hors rôle » (exit 2 — faux positif depuis la bascule du 24/12, masqué tant que l'outil lisait sous
+  `unified_store`). Corrigé : `*outside-seat*` devient une note en §3, exit 2 réservé aux rôles **hors flotte**
+  (ni `unified_store` ni membre de `store_fleet`) ; répétition sur conteneur jetable (exit 2 avec un rôle hors
+  flotte, exit 0 avec la seule session de siège, comportement initial quand `store_fleet` n'existe pas) ;
+  auto-test 42/42 ; production : exit 0 (14 échantillons, toutes adresses publiques attribuées).
+- **1 `ERROR` dans la fenêtre, qui n'est pas de cette lane** : 18:01:11Z, `column "roosync_messages.created_at"
+  must appear in the GROUP BY clause` — session d'un client local d'ai-01 sous le rôle de siège, requête de
+  diagnostic sur `roosync_messages` ; sans effet sur le store.

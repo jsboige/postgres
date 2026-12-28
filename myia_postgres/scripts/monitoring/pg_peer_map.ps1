@@ -62,8 +62,9 @@
        and no session of another role sits outside the fleet prefix
     1  a public address is not attributed (not matched, ambiguous: a lone address for several
        seats, more addresses than free seats; or seen too little)
-    2  a client session under another role than unified_store carries no fleet prefix (role, address,
-       state and start time are listed); the administration account's own local sessions are not counted
+    2  a client session under a role outside the fleet (neither unified_store nor a member of
+       store_fleet) carries no fleet prefix (role, address, state and start time are listed); the
+       administration account's own local sessions are not counted
     3  the tool could not measure (psql failed through docker, or the reading account cannot see the
        sessions of other roles)
 
@@ -73,6 +74,10 @@
     column hidden to that role). Sessions of the fleet role without application_name are a NOTE, not a
     failure: measured 2026-12-15, short reads of roosync_dashboards over the gateway every ~20 s,
     TLS on or off (the lane's own pg_dump and section 6 probe look the same).
+    A seat role without application_name is the same note: since a seat switches to its role, the
+    seat's own dashboard reader connects under it (measured 2026-12-28 on the ai-01 seat: ~9.5 short
+    unnamed connections a minute, none in TLS). The role names the seat, so it is reported, not
+    flagged; only a role outside the fleet keeps exit 2.
 #>
 param(
     [string]$Container       = 'postgres_production',
@@ -410,6 +415,12 @@ if ("$visibility".Trim() -ne 't') {
 }
 # The administration account's own sessions over the local socket (the lane's queries, running beside
 # this tool) are not "outside the role": over TCP, the same account without the prefix stays flagged.
+# A member of store_fleet other than unified_store (a seat role) without the prefix is a NOTE like the
+# fleet role's own unnamed sessions: since a seat switches to its role, the seat's dashboard reader
+# connects under it (measured 2026-12-28: ~9.5 short unnamed connections a minute, no TLS). The role
+# names the seat. to_regrole and coalesce keep a server without the group at the first behaviour
+# (such a session stays a session outside the fleet).
+$seatRoleSql = "coalesce(pg_has_role(usename, to_regrole('store_fleet'), 'MEMBER'), false) AND usename NOT IN ('unified_store', '$adminSql')"
 $sql = @"
 SELECT split_part(application_name, ':', 3) AS k, count(*) AS n FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND application_name LIKE '$prefixSql%' GROUP BY 1
@@ -417,15 +428,19 @@ UNION ALL
 SELECT '*outside-name*', count(*) FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename = 'unified_store'
 UNION ALL
+SELECT '*outside-seat*', count(*) FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND $seatRoleSql
+UNION ALL
 SELECT '*outside-role*', count(*) FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
    AND NOT (usename = '$adminSql' AND client_addr IS NULL)
+   AND NOT ($seatRoleSql)
 ORDER BY 1
 "@
 
 $hostSnapshots = @{}      # address -> int[]
 $fleetSnapshots = @{}     # machine -> int[]
-$outsideNameSeen = 0; $outsideRoleSeen = 0
+$outsideNameSeen = 0; $outsideRoleSeen = 0; $outsideSeatSeen = 0
 Write-Output "=== 1. INSTANTANES APPARIES (port hôte $Port ‖ sessions par siège, cote serveur) ==="
 for ($s = 0; $s -lt $Samples; $s++) {
     $h = @{}
@@ -437,12 +452,13 @@ for ($s = 0; $s -lt $Samples; $s++) {
         Write-Output "ERROR: psql failed through docker (exit $LASTEXITCODE): $($raw -join ' ')"
         exit 3
     }
-    $g = @{}; $outsideName = 0; $outsideRole = 0
+    $g = @{}; $outsideName = 0; $outsideRole = 0; $outsideSeat = 0
     foreach ($line in $raw) {
         $t = "$line".Trim()
         if ($t -notmatch '^([^|]+)\|(\d+)$') { continue }
         switch ($Matches[1]) {
             '*outside-name*' { $outsideName = [int]$Matches[2] }
+            '*outside-seat*' { $outsideSeat = [int]$Matches[2] }
             '*outside-role*' { $outsideRole = [int]$Matches[2] }
             default          { $g[$Matches[1]] = [int]$Matches[2] }
         }
@@ -453,7 +469,7 @@ for ($s = 0; $s -lt $Samples; $s++) {
     $hostSum = 0; foreach ($v in $h.Values) { $hostSum += $v }
     $fleetSum = 0; foreach ($v in $g.Values) { $fleetSum += $v }
     Write-Output ('{0}  hote    {1}   [{2}]' -f $stamp, $hostLine, $hostSum)
-    Write-Output ('          serveur {0}   [{1}]  hors-nom={2} hors-role={3}' -f $fleetLine, $fleetSum, $outsideName, $outsideRole)
+    Write-Output ('          serveur {0}   [{1}]  hors-nom={2} hors-role={3} hors-siege={4}' -f $fleetLine, $fleetSum, $outsideName, $outsideRole, $outsideSeat)
     $allHost = @(@($hostSnapshots.Keys) + @($h.Keys) | Sort-Object -Unique)
     foreach ($a in $allHost) {
         if (-not $hostSnapshots.ContainsKey($a)) { $hostSnapshots[$a] = @() }
@@ -470,6 +486,7 @@ for ($s = 0; $s -lt $Samples; $s++) {
     }
     if ($outsideName -gt $outsideNameSeen) { $outsideNameSeen = $outsideName }
     if ($outsideRole -gt $outsideRoleSeen) { $outsideRoleSeen = $outsideRole }
+    if ($outsideSeat -gt $outsideSeatSeen) { $outsideSeatSeen = $outsideSeat }
     if ($s -lt ($Samples - 1)) { Start-Sleep -Seconds $IntervalSeconds }
 }
 
@@ -521,17 +538,29 @@ foreach ($a in ($hostSnapshots.Keys | Sort-Object)) {
 
 Write-Output '=== 3. SESSIONS SANS PREFIXE FLOTTE ==='
 if ($outsideRoleSeen -gt 0) {
-    Write-Output "HORS ROLE : $outsideRoleSeen session(s) d'un autre role que unified_store, sans prefixe (sessions locales du compte $AdminRole non comptees) — details :"
+    Write-Output "HORS ROLE : $outsideRoleSeen session(s) d'un role hors flotte (ni unified_store ni membre de store_fleet), sans prefixe (sessions locales du compte $AdminRole non comptees) — details :"
     $detailSql = @"
 SELECT usename||' | '||coalesce(host(client_addr),'local')||' | '||coalesce(state,'?')||' | '||to_char(backend_start AT TIME ZONE 'UTC','HH24:MI:SS')||'Z'
   FROM pg_stat_activity
  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND usename <> 'unified_store'
    AND NOT (usename = '$adminSql' AND client_addr IS NULL)
+   AND NOT ($seatRoleSql)
  ORDER BY backend_start
 "@
     docker exec $Container psql -U $AdminRole -d unified_store -t -A -c $detailSql 2>&1 | ForEach-Object { '  ' + "$_".Trim() }
 } else {
     Write-Output 'aucune session d''un autre role sans prefixe'
+}
+if ($outsideSeatSeen -gt 0) {
+    Write-Output "hors siege : $outsideSeatSeen session(s) au plus d'un role membre de store_fleet (role de siege) sans application_name — details :"
+    $seatSql = @"
+SELECT usename||' | '||coalesce(host(client_addr),'local')||' | '||coalesce(state,'?')||' | '||to_char(backend_start AT TIME ZONE 'UTC','HH24:MI:SS')||'Z'
+  FROM pg_stat_activity
+ WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') NOT LIKE '$prefixSql%' AND $seatRoleSql
+ ORDER BY backend_start
+"@
+    docker exec $Container psql -U $AdminRole -d unified_store -t -A -c $seatSql 2>&1 | ForEach-Object { '  ' + "$_".Trim() }
+    Write-Output '           (lecteur de tableaux de bord du siege passe sous son role depuis sa bascule — meme lecture que le hors-nom des autres sieges ; note, pas une alerte)'
 }
 if ($outsideNameSeen -gt 0) {
     Write-Output "hors nom : $outsideNameSeen session(s) au plus du role unified_store sans application_name (mesure 15/12 : lectures roosync_dashboards de courte duree via la passerelle — note, pas une alerte)"
@@ -541,7 +570,7 @@ if ($outsideNameSeen -gt 0) {
 
 Write-Output '=== 4. VERDICT ==='
 if ($outsideRoleSeen -gt 0) {
-    Write-Output "exit 2 : $outsideRoleSeen session(s) client d'un autre role que unified_store sans prefixe '$FleetPrefix' (voir 3)"
+    Write-Output "exit 2 : $outsideRoleSeen session(s) client d'un role hors flotte sans prefixe '$FleetPrefix' (voir 3)"
     exit 2
 }
 foreach ($note in $excessNotes) {
