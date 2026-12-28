@@ -527,3 +527,51 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   pas. Raison de ne pas choisir l'heure seul : après le changement, un processus du siège qui se reconnecte avec
   l'ancienne valeur est refusé jusqu'à l'écriture de la ligne et la publication d'un build.
 - web2 relancé une fois (DM MEDIUM `pg-5845-web2-relance-20261227T2331Z`, forme fermée a/b/c).
+
+### 27/12 23:45Z — réémission du mot de passe du rôle pilote : faite
+
+- **Confirmation** : DM HIGH `ai01-rx-5845-reponse-b-20261227T2342Z` (23:42Z), signé « siège, session
+  9ff4a1aa » — option (b), créneau « maintenant jusqu'à 01:00Z » (sinon 28/12 09:45Z : le tir de cycle du
+  siège est à 09:40Z). Relais immédiat par le canal inter-sessions de Claude Code (`roo-extensions-5c`).
+- **`--check`** (lecture seule, 23:41:47Z) : exit 0 — rôle conforme, membre de `store_fleet`, réglages
+  `log_statement=none min_duration=-1 encryption=scram-sha-256`, chemin par l'adresse propre protégé par mot
+  de passe, 23 sessions ouvertes, aucune valeur précédente détenue. Sa sonde « mauvais mot de passe » = les
+  2 refus `FATAL` de 23:41:49Z (attribués à tort un moment à un autre opérateur : c'était ce `--check`).
+- **Rotation** : `rotate-seat-role-password.sh --seat myia-ai-01.roo-extensions --store-in
+  D:\postgres\.tmp\step2-ai01-reissue\seat-myia-ai-01-roo-extensions.env --allow-production --container
+  postgres_production` → exit 0, `ROTATED | … at 2026-12-27T23:45:15Z`. PASS : le mot de passe neuf ouvre
+  une session par TCP en TLS ; le rôle lit `conversations` (18 819 lignes) ; fichier de 376 octets (3
+  commentaires, `PGUSER`, `PGPASSWORD`), mode relu 644 (sans effet sur `D:`). Aucune valeur affichée ;
+  sessions du rôle 5 avant, 3 après, aucune fermée par l'outil.
+- **Remise (b)** : rien dans le store. Chemin seul, envoyé vers 23:50Z par le canal inter-sessions — le RSM
+  du siège était déjà coupé (28P01), un DM RooSync ne l'aurait pas joint.
+- **Côté siège** (rapporté par la session 9ff4a1aa, tableau sur #5845) : sauvegarde locale du `.env`, ligne
+  `UNIFIED_STORE_PG_URL` remplacée (mot de passe seul ; adresse locale `127.0.0.1:5433` conservée),
+  lecture PostgreSQL depuis un processus neuf à 23:49:41Z (`roosync_dashboard_messages` 195 081 lignes,
+  `roosync_messages` 108 228), build publié à 23:50Z (`build-2392446733463e6d`).
+- **Vérifié côté serveur** (23:51:56Z) : 8 sessions sous le rôle, toutes ouvertes après 23:50:06Z, étiquetées
+  reader (5) et writer (3) `myia-ai-01:build-2392446733463e6d` ; 0 session d'ai-01 sous `unified_store`
+  (32 sessions sous le compte partagé = les autres sièges) ; 0 refus après 23:50:05,600Z.
+- **Coupure mesurée** (journal serveur, par adresse source) : clients du siège via la passerelle
+  `172.17.0.1` refusés de 23:45:19Z à 23:50:05Z (953 lignes) ; première connexion réussie avec la valeur
+  neuve à 23:49:32Z → **≈ 4 min 10 s** sans connexion. Le siège avait d'abord annoncé 8 min 16 s (comptés
+  depuis les 2 refus de 23:41:49Z) ; corrigé sur #5845 à 23:56Z. `172.17.0.4` = le conteneur Postgres
+  lui-même (connexions par `docker exec` à l'intérieur) : même adresse pour les sondes de l'outil.
+- **Fichier local retiré** à 23:55Z (`rm -f` isolé) après « écrit et vérifié » du siège ; dossier vide, aucun
+  `.pending`. Sauvegarde locale de l'ancienne valeur supprimée par le siège (valeur morte côté serveur).
+- **Erreur de la lane au journal** : 23:47Z, `ERROR: syntax error at or near ")"` sous `store_admin` — un
+  lot de lecture portait une seconde instruction inutile (`from ()`), passée par le linter (il ne vérifie
+  pas la syntaxe).
+- **À retrancher au balayage de 06:29Z** (refus `seat.myia-ai-01.roo-extensions`) : 2 (19:17:42Z, check),
+  2 (23:41:49Z, check), 2 (23:45:13Z, sonde de l'outil), 953 (23:45:19 → 23:50:05Z, clients attardés du siège
+  pendant la bascule — la coupure annoncée) ; aucune autre source.
+- **Leçons pour le prochain siège** (accord avec le siège, #5845, et #5884 ouvert par lui) : l'heure se
+  pose sur le `global` avant le changement serveur ; « la valeur dans les mains du siège d'abord » exige un
+  **rôle de remplacement créé d'avance** (un rôle n'a qu'un mot de passe) pour un siège déjà basculé. Pendant
+  la coupure, les tableaux de bord du siège ont été servis depuis une copie ancienne et trois messages ont
+  été répondus « envoyés » sans atteindre PostgreSQL (#5884).
+- **`myia-po-2025`** : son mot de passe de rôle (créé 26/12 09:17Z) a séjourné dans `roosync_attachments`
+  du 26/12 09:19Z à 18:36Z — lisible par tout porteur de DML (voir plus haut) pendant ≈ 9 h. À réémettre
+  avant sa bascule (le rôle n'a aucune session : rotation sans coupure, ou suppression/recréation), remise
+  quand le siège est réveillé, durée courte. web2 : relance portée par la session du siège (27/12 23:58Z).
+- **Preuves** : #5072 `issuecomment-8133784460`, #5845 `issuecomment-8133787875`, dossier `…` (ce commit).
