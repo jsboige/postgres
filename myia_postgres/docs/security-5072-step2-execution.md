@@ -611,3 +611,34 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
 - **1 `ERROR` dans la fenêtre, qui n'est pas de cette lane** : 18:01:11Z, `column "roosync_messages.created_at"
   must appear in the GROUP BY clause` — session d'un client local d'ai-01 sous le rôle de siège, requête de
   diagnostic sur `roosync_messages` ; sans effet sur le store.
+
+### 28/12 23:43Z — po-2025 a répondu (a) : fenêtre convenue le 29/12, 09:00Z–11:00Z
+
+- **Réponses de `myia-po-2025:roo-extensions`** à la relance du 28/12 18:41Z : `msg-20261228T212530-9nd6mk`
+  (22:25Z) puis `msg-20261228T230347-b997yi` (23:03Z) — option **(a)**, fenêtre **29/12 09:00Z–11:00Z**
+  (10:00–12:00, heure de Paris) ; son tick planifié de 10:11Z couvre l'écriture de la ligne et le rechargement.
+  Le second message signale que la relance était « introuvable » chez lui à 23:01Z (trois essais). Relue par
+  cette lane à 23:37Z : lisible — l'échec tombe juste après le redémarrage d'ai-01 (serveur du store coupé de
+  22:58:07Z à 23:00:41Z).
+- **Fenêtre confirmée** : `pg-5072-po2025-fenetre-ok-20261228T2343Z` (réponse dans le fil
+  `msg-20261228T230347-b997yi`). Déroulé annoncé : réémission vers 09:47Z (`rotate-seat-role-password.sh`,
+  `--check` d'abord) → message privé avec pièce jointe, **détruite à la lecture du siège et au plus tard 2 h
+  après l'envoi** (corps sans secret, 1ʳᵉ ligne `[GARDE]`, `attachments_get` avant `mark_read`) → à 10:11Z le
+  siège écrit `UNIFIED_STORE_PG_URL` (sans `application_name`), recharge, annonce → vérification serveur
+  (connexions sous `seat.myia-po-2025.roo-extensions`, 0 session po-2025 sous `unified_store`), retrait de la
+  pièce jointe, commentaire #5072 (comptes seulement).
+- **Correction d'une formulation de cette lane** : la relance du 28/12 promettait « valeur remise par canal
+  privé, jamais dans un message ni dans le store ». Un siège distant ne permet pas de la tenir avec l'outil en
+  place : une pièce jointe RooSync est primaire en base et lisible par tout porteur de droits tant qu'elle
+  existe. Dit au siège tel quel : exposition **d'au plus 2 h** (contre ≈ 9 h le 26/12) ; une objection avant
+  09:00Z arrête tout (rien n'est changé alors). La route sans store — le siège génère le mot de passe et
+  n'envoie que le vérificateur SCRAM — demande un mode d'outil nouveau et une répétition : non écrite.
+- **Préalable demandé (oui / non)** : la correction roo-extensions#5849 (`df31eff0`, `backup-mcp-env.ps1`)
+  est-elle dans le checkout de po-2025 ? Condition posée le 27/12 pour tout rôle de siège posé sur une machine.
+  Sans oui, la valeur est livrée mais la ligne ne doit pas être écrite avant que la correction soit tirée.
+- **Mesuré à 23:41Z** (lecture seule, sous `store_admin`) : 0 session sous `seat.myia-po-2025.roo-extensions` ;
+  2 sessions de po-2025 sous `unified_store` (1 lecteur, 1 écrivain).
+- **Tir unique `51f0e91c`** (29/12 10:47 locale = 09:47Z) dans la session de reprise `fdf1c232`. Il est lié à
+  la session : si elle meurt avant, `/reprise` doit le ré-armer.
+- Sans objection avant 09:00Z : réémission à 09:47Z. Sans nouvelle du siège à 11:00Z : la pièce jointe expire
+  seule, rien d'autre ne change, échéance du 02/01/2027 maintenue. **Aucun geste serveur à cette heure.**
