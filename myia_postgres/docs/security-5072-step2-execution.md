@@ -575,3 +575,19 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   avant sa bascule (le rôle n'a aucune session : rotation sans coupure, ou suppression/recréation), remise
   quand le siège est réveillé, durée courte. web2 : relance portée par la session du siège (27/12 23:58Z).
 - **Preuves** : #5072 `issuecomment-8133784460`, #5845 `issuecomment-8133787875`, dossier `…` (ce commit).
+
+### 28/12 01:42Z — web2 a exécuté le script corrigé ; les deux copies Drive de `mcp-env` sont masquées
+
+- **Mesuré par web2** (commentaire #5845 `8135896662`, 01:46:05Z ; `[CLAIMED]` 01:42:16Z, `[RELEASED]` 01:46:14Z ;
+  relu par cette lane au cycle de 06:29Z) : `git pull` (`main` = `origin/main` = `4dba07b6`) puis
+  `backup-mcp-env.ps1` → exit 0 le **28/12 01:42:42Z** ; `shared-state/mcp-env/myia-web2.env` = **3 453 octets**
+  (avant 3 263, 13/11), écrit 01:42:42Z, marqueur ×1, 0 ligne `UNIFIED_STORE_PG_URL` en forme claire, aucun
+  `.tmp` laissé à côté. Comptages et dates seuls, aucune valeur lue.
+- **DM** : `msg-20261228T014623-rm5ko3` (02:46Z) et `msg-20261228T025301-m9kq2d` (03:53Z) de
+  `myia-web2:roo-extensions`, lus puis marqués lus ; ACK `pg-5845-web2-ack-20261228T0631Z`. Le lien
+  `8136722477` du second DM répond **404** côté GitHub — sans conséquence, la preuve est `8135896662`.
+- **Conséquence** : la condition « copies `mcp-env` masquées » du geste 5 est remplie **des deux côtés**
+  (ai-01 27/12 10:20:48Z, web2 28/12 01:42:42Z). Rien d'autre attendu de web2 sur #5845. Restent le geste 3
+  (plafond `pg_hba`, attend po-2025 sous son rôle), le geste 5 (retrait de `unified_store`) et le geste 6
+  (recréation). **Aucun geste serveur.**
+- **Preuves** : #5845 `issuecomment-8141601871`, #5072 `issuecomment-8141602336`, ce commit.
