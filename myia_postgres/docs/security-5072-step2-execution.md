@@ -705,3 +705,31 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   est retirée avant 11:48Z, **le fichier local est gardé**, et la remise se refait au cycle de 18:53Z **sans
   nouvelle rotation** (la valeur du fichier local est celle en vigueur). Le cycle de 12 h (`5c202d5e`) reste le
   filet de sécurité.
+
+### 29/12 11:47Z — bascule de po-2025 effective et vérifiée ; nettoyage fait
+
+- **Chronologie réelle du siège** (ses deux messages, 11:14Z et 11:16Z) : son cycle a tourné **à partir de
+  10:52Z** (le tick annoncé à 10:41Z n'était pas l'heure de début) ; pièce jointe prise par `attachments_get`
+  (378 o), puis `mark_read` ; `UNIFIED_STORE_PG_URL` réécrite dans le `.env` du RSM avec le rôle
+  `seat.myia-po-2025.roo-extensions`, `sslmode=no-verify`, **sans `application_name`** (ni hôte ni identifiant
+  inscrits ici : ce dépôt est public) ; sauvegarde du `.env` d'origine conservée hors git chez lui ; rechargement
+  par arrêt/respawn de **son seul** child RSM (aucun autre siège touché) ; **preuve `usename` à 11:13:42Z**,
+  session `roo-state-manager:reader:myia-po-2025:…` ouverte sous le rôle de siège.
+- **Vérification de cette lane à 11:47Z** (lecture seule, sous `store_admin`) : **10 sessions** sous
+  `seat.myia-po-2025.roo-extensions` (lecteur et écrivain, pool ouvert à 11:46:03Z, client 172.17.0.1) et
+  **0 session** de po-2025 sous `unified_store` ⇒ **bascule effective**.
+- **Nettoyage** : `attachments_delete` de `af554527-46cd-4d56-a7d0-9e0c4390abd4` (378 o libérés) — relu en base :
+  la ligne a disparu, total des pièces jointes 1 068 → 1 067 ; `rm -f` **isolé** du fichier local
+  `.tmp\step2-po2025\seat-myia-po-2025-roo-extensions.env` — relu : le dossier est vide. **La valeur n'existe plus
+  que dans le `.env` du siège.**
+- **Commentaire #5072** posté (`issuecomment-8184427349`) : comptes et heures seulement, ni adresse ni identifiant
+  ni chaîne de connexion, comme l'exige le fil. Il annonce **2 sièges basculés sur 9** (ai-01 le 24/12, po-2025
+  le 29/12) et les gestes restants (3, 5, 6).
+- **Deux enseignements durables** :
+  1. **La destruction à la lecture ne supprime pas la ligne de la pièce jointe.** Mesuré : le siège a pris la pièce
+     à 11:13Z, la ligne était **encore en base à 11:47Z** (34 min plus tard) ; c'est l'`attachments_delete`
+     explicite qui l'enlève. Ne pas compter sur la lecture pour nettoyer le store — mesurer et retirer.
+  2. **Une fenêtre de 2 h est trop courte pour un siège dont le cycle démarre après 10:50Z.** Prochain créneau :
+     **4 h**, avec l'heure de début du cycle du siège annoncée avant l'ouverture.
+- **Reste** : gestes 3 (plafond `pg_hba`), 5 (retrait de `unified_store`), 6 (recréation du conteneur + rétention
+  du journal) ; 7 sièges de la flotte restent sur le compte partagé `unified_store`. Échéance 02/01/2027.
