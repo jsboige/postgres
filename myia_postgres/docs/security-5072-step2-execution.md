@@ -674,3 +674,34 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   ligne `epita-key.env` déposée à 05:06:50Z par une autre lane, postérieure au dump de 02:33Z. Aucune trace
   du mot de passe de rôle dans les pièces jointes.
 - **Aucun geste serveur à 07:00Z.**
+
+### 29/12 09:47Z — rotation réémise, valeur remise au siège, en attente de sa bascule (tick 10:41Z)
+
+- **Contrôle d'avant geste** (`rotate-seat-role-password.sh --check`, lecture seule, exit 0) : rôle
+  `seat.myia-po-2025.roo-extensions` présent, simple rôle, membre de `store_fleet`, `encryption=scram-sha-256`,
+  **0 session ouverte** ; l'ancienne valeur (remise le 26/12) était encore acceptée sur TCP ; aucune objection du
+  siège depuis sa confirmation de 00:08Z. Le contrôle laisse des lignes de refus dans le journal serveur : elles
+  lui appartiennent (son propre sondage de mauvais mot de passe).
+- **Rotation** (`--allow-production --container postgres_production`, exit 0, **09:47:42Z** heure du serveur) :
+  nouvelle valeur prouvée sur TCP en TLS (ouverture de session **et** lecture d'une vraie table — `conversations`,
+  18 867 lignes) ; **ancienne valeur refusée** ; **0 session de ce rôle avant et après** (aucune coupure) ; valeur
+  écrite dans `D:/postgres/.tmp/step2-po2025/seat-myia-po-2025-roo-extensions.env` (`PGUSER` + `PGPASSWORD`,
+  378 o), jamais affichée. Le `chmod 600` est sans effet sur `D:` (`noacl`) : l'ACL du dossier porte la protection
+  (MYIA + Système), lue et resserrée le 28/12 23:55Z.
+- **Remise** : message `pg-5072-po2025-remise-20261229T0950Z` à `myia-po-2025:roo-extensions`, **livré à
+  09:48:06Z** (horodatage du store), pièce jointe `af554527-46cd-4d56-a7d0-9e0c4390abd4`
+  (`seat-myia-po-2025-roo-extensions.env`, 378 o), `destruct_after: 2h` (11:48:06Z) et destruction à la lecture
+  par le siège ; **première ligne `[GARDE]`** ; le corps ne porte aucune valeur. Le message demande l'ordre
+  `attachments_get` → `mark_read` → écriture de `UNIFIED_STORE_PG_URL` (sans `application_name`) → rechargement →
+  annonce, et l'annonce **après** la bascule seulement.
+  *Réserve honnête* : ce message porte « 09:50Z (heure lue) » pour sa propre date — l'heure réelle est
+  09:48:06Z ; corriger au prochain post.
+- **Mesuré à 09:49Z** (lecture seule, sous `store_admin`) : 1 ligne de pièce jointe en base pour ce message ;
+  **0 session sous le rôle de siège de po-2025** ; **11 sessions po-2025 encore sous `unified_store`** — bascule
+  non faite, attendue à son tick de 10:41Z.
+- **Observateur unique** : tir unique `f6e10a03` (`52 11 29 12 *` = 10:52Z), lié à la session. À l'annonce :
+  preuve serveur sur `usename`, `attachments_delete`, `rm -f` isolé du fichier local, commentaire #5072 (comptes
+  seulement), dossier + mémoires, commit + push, `[DONE]`, `CronList` de preuve. Sans annonce : la pièce jointe
+  est retirée avant 11:48Z, **le fichier local est gardé**, et la remise se refait au cycle de 18:53Z **sans
+  nouvelle rotation** (la valeur du fichier local est celle en vigueur). Le cycle de 12 h (`5c202d5e`) reste le
+  filet de sécurité.
