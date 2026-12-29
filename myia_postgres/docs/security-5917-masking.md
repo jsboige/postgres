@@ -57,10 +57,11 @@ is in `mask-by-fingerprint-01..05.sql`, the scanner's list is turned into a scop
 
 The masking functions run the four candidate patterns of the reference scanner
 (`roo-extensions .tmp/c41/nc-where.mjs`) and look the candidates up by SHA-256. A differential
-test (`.tmp/5917/synth-*.py|.mjs`, fake values only) compares the server with the scanner's
-engine on 3 066 strings, 3 000 of them drawn at random: **no difference** (666 strings with a
-value, the same names on both sides; 2 400 blind on both sides), and after the SQL mask neither
-the server nor the scanner's patterns find anything. The test caught two defects before the pass:
+test (`scripts/security/mask-by-fingerprint-selftest.sh`, fake values only, reproducible) compares
+the server with the scanner's engine on 3 066 strings, 3 000 of them drawn at random: **no
+difference** (the strings that carry a value carry the same names on both sides; the others are
+blind on both sides), and after the SQL mask neither the server nor the scanner's patterns find
+anything. The test caught two defects before the pass:
 
 - `\s` is not the same set in JavaScript and in the server (the server's has no U+00A0, no
   U+FEFF): a value followed by a no-break space was seen by the scanner and not by the first
@@ -133,6 +134,12 @@ fingerprints, planted control found:
 
 The list it produced is empty (`[]`). The control the scanner plants was found, so the instrument
 worked: 0 is a measure, not a silence.
+
+A count by the marker string (`LIKE '%<masqué:%'`) reads 124 rows in `messages`, 31 in
+`roosync_messages` and 2 in the dashboard: 8 of them are outside the scope, and they are messages
+that *talk about* the marker (this lane's own request and reply, a dashboard post, and
+conversations of other seats). That count is a heuristic; the recount by fingerprint above is the
+measure.
 
 Posted on the issue, counts only: `[BEFORE]` comment `8190104766` (15:15Z), `[AFTER]` comment
 `8190297165` (15:21Z).
