@@ -4,3 +4,6 @@
 /Dockerfile*.template          linguist-language=Dockerfile
 # MyIA tooling: shell scripts must stay LF (CRLF breaks bash inside the containers)
 /myia_postgres/**/*.sh         text eol=lf
+# the SQL parts of the masking tool are streamed into psql: a carriage return would end the meta-command
+/myia_postgres/**/*.sql        text eol=lf
+/myia_postgres/**/*.py         text eol=lf
