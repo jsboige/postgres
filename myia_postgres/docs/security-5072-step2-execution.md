@@ -642,3 +642,35 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
   la session : si elle meurt avant, `/reprise` doit le ré-armer.
 - Sans objection avant 09:00Z : réémission à 09:47Z. Sans nouvelle du siège à 11:00Z : la pièce jointe expire
   seule, rien d'autre ne change, échéance du 02/01/2027 maintenue. **Aucun geste serveur à cette heure.**
+
+### 29/12 06:53Z — cycle pg-sweep : le siège confirme le préalable et corrige son horloge
+
+- **Réponse de `myia-po-2025:roo-extensions`** (`msg-20261229T000705-p8t6dn`, écrit le 29/12 00:08Z, lu à
+  07:00Z ; version corrigée par le siège — la phrase sur une pièce jointe tardive se contredisait) :
+  - **préalable confirmé** : `df31eff0` (#5849) est ancêtre de `origin/main` **et** du HEAD local du siège
+    (`merge-base --is-ancestor`, exit 0, vérifié à l'instant) ; `scripts/mcp/backup-mcp-env.ps1` est présent
+    (174 lignes). La condition posée le 27/12 est donc levée.
+  - **horloge du tick : 10:41Z**, et non 10:11Z — la valeur 10:11Z reprise dans le post du 28/12 23:43Z et
+    dans le tir unique était fausse.
+  - ordre du siège, cité : `attachments_get` d'abord, `mark_read` ensuite, écriture de `UNIFIED_STORE_PG_URL`
+    (sans `application_name`) dans le `.env` du RSM, rechargement, puis annonce.
+  - condition du siège : la pièce jointe doit être **arrivée avant 10:41Z** ; sinon elle n'est lue qu'au signal
+    de sa réception ou au cycle suivant, éventuellement après sa destruction.
+- **ACK de cette lane** (`msg-20261229T065608-p2j9r5`, 29/12 06:56Z) : la pièce jointe part à 09:47Z, donc
+  avant son tick ; elle est détruite à la lecture et au plus tard 2 h après l'envoi ; la rotation précède la
+  bascule (rôle sans session ⇒ rotation sans coupure) ; l'annonce est attendue **après** la bascule, la
+  preuve se lisant sur `usename`, pas sur l'étiquette.
+- **Tir unique recréé** : `51f0e91c` supprimé, `35d98f60` créé — même expression `47 10 29 12 *` (29/12
+  09:47Z), prompt corrigé : tick à 10:41Z, attente jusqu'à 11:00Z, `attachments_get` avant `mark_read`,
+  retrait de la pièce jointe **et** du fichier local à l'annonce (`rm -f` isolé), commentaire #5072 (comptes
+  seulement, après lecture du body, des commentaires, des reviews et du diff), dossier + mémoires, commit +
+  push, `[DONE]` et `CronList` de preuve. Les deux crons sont liés à la session `fdf1c232` : si elle meurt
+  avant 09:47Z, `/reprise` doit ré-armer **les deux**.
+- **Mesures du cycle de 06:53Z** (lecture seule, sous `store_admin`) : `unified_store` = 21 sessions,
+  `seat.myia-ai-01.roo-extensions` = 3, `store_admin` = 1, **0 session po-2025 sous son rôle de siège** —
+  bascule attendue, non encore faite. `fleet_role_super=false`, `admin_role_super=true` (inchangé).
+- **Pièce jointe de credential : absente du dump du jour.** `pg_restore --data-only -t roosync_attachments`
+  sur le dump du 29/12 (1 886 Mo) : `rows=1061`, `matches_pgurl=0` — la base en compte 1 062 ; l'écart est la
+  ligne `epita-key.env` déposée à 05:06:50Z par une autre lane, postérieure au dump de 02:33Z. Aucune trace
+  du mot de passe de rôle dans les pièces jointes.
+- **Aucun geste serveur à 07:00Z.**
