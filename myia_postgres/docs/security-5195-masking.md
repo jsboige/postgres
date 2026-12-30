@@ -101,3 +101,78 @@ untouched. Fixed mask: `***:***` (user and password hidden; the scheme and host 
 
 Rollback: restore the CSV from the preservation copy (deleted after step 4) — or
 re-ingest the conversations from their sources (the store is a derived index).
+
+---
+
+## Second pass (2026-12-30 19:00Z–19:21Z) — the credential was LIVE again
+
+`myia-ai-01:roo-extensions` asked on 30/12 11:26Z to re-run the probe and, on 0,
+tick the boxes and close #5195. The probe returned **0 for its own single shape**
+(`UNIFIED_STORE_PG_URL=postgres://<user>:<password>@`). That verdict was **true and
+insufficient**: the probe measures one spelling only (its own docstring says so).
+
+A wider measurement — search on the **whole value**, not on the URL form — found
+**16 rows of the store carrying the still-valid `unified_store` password**:
+
+| Column | Rows |
+|---|---|
+| `messages.content` | 10 |
+| `messages.tool_calls` | 5 |
+| `roosync_messages.body` | 1 |
+
+Oldest 03/09, newest 03/12 16:21Z.
+
+## Proof of life (the part that decides)
+
+A value written in clear is only a *risk*; a value that still **authenticates** is a
+*live credential*. Proof, done inside the container, value never leaving it:
+
+- read the candidate `(user, password)` pairs out of the store itself;
+- authenticate them **over TCP to the container's own IP** (172.17.0.5:5432), where
+  `pg_hba` requires `scram-sha-256`;
+- **never over the local socket** — `local` / `127.0.0.1` / `::1` are `trust` in
+  `pg_hba`, so a loopback test passes **without checking any password** (false
+  positive). The oracle was validated first with a deliberately wrong password,
+  which must be rejected;
+- the password never appears in a command line, a file, or a session output.
+
+Result: 11 candidate pairs, **1 authenticates** as `unified_store`. The credential
+was live.
+
+## Masking (protocol of 23/12, same guards)
+
+Preservation copy to the **USB leg only** (15 `messages` rows + 1 `roosync_messages`
+row), then **one transaction** with count guards:
+
+- `UPDATE messages SET content = replace(content, p, '***')` → 10 rows;
+- `UPDATE messages SET tool_calls = replace(tool_calls::text, p, '***')::jsonb` → 5 rows;
+- `UPDATE roosync_messages SET body = replace(body, p, '***')` → 1 row;
+- guard: total rows carrying the value must be **16** before, **0** after, recounted
+  **inside the same transaction**; any mismatch → rollback.
+
+Output: `masked: content=10 tool_calls=5 body=1 (total before=16, after=0)`, COMMIT.
+The `tool_calls` replacement keeps valid JSON (`replace(...::text)::jsonb`).
+
+## Independent re-verification
+
+- whole-value search over the 4 columns → **0 row** carries the value;
+- liveness re-test → **0 live** pair of 10 candidates;
+- the repo probe → 0 for its shape;
+- the 16 rows are **intact** (nothing deleted, only the value replaced);
+- container temp files and the USB copy removed after verification.
+
+## Why the password is still valid
+
+Masking a store does not invalidate anything: the password of the `unified_store`
+role is unchanged. **Retiring that shared role (#5072, geste 5) is what closes the
+exposure** — 7 seats still authenticate with it. This is the subject of the registry
+question `Q-PG-5` on the `global` dashboard.
+
+## Residues, said as they are
+
+- the **dumps** (including the one of 30/12) hold the pre-mask rows in clear;
+- the **Qdrant index** and the local session skeletons are separate stores;
+- the **credential itself remains valid** until the role is retired.
+
+Rollback of this pass: restore from the USB preservation copy (deleted after
+verification) or re-ingest from the conversation sources.
