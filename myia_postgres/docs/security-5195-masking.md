@@ -204,13 +204,22 @@ Four columns, all read by every seat: **no shape-based probe can claim more than
 
 ### The three shapes the probe was blind to
 
-| Shape | Where it was found on 30/12 |
-|---|---|
-| URL without the variable name (`postgres://` / `postgresql://`) | 3 of the 16 rows |
-| `PASSWORD=` assignment line (`.env`, compose, shell) | found by whole-value search only |
-| password inside a JSON tool call (`messages.tool_calls`) | 5 of the 16 rows |
+Named by the probe's owner on 30/12 21:53Z. What was measured on the pass:
 
-Candidate extraction, server side, values replaced by a fingerprint before they
+| Scope | Rows on 30/12 |
+|---|---|
+| URL form **with** the variable name — the probe's own shape | 0 |
+| URL form (`postgres://` / `postgresql://`), with or without the variable name | 5 |
+| **whole value**, whatever the spelling around it | **16** (10 `content`, 5 `tool_calls`, 1 `roosync_messages.body`) |
+
+So 11 rows carried the value outside any URL form. **Not measured**: how those
+11 split between a `PASSWORD=` assignment line and other spellings — the pass
+counted by column, not by shape. The `tool_calls` column alone held 5 rows: a
+probe that reads `messages.content` only cannot see them.
+
+Form of the candidate extraction (rewritten from the notes of the pass — the
+scratch files were deleted after the gesture; **re-rehearse on a throwaway
+container before reuse**). Values are replaced by a fingerprint before they
 leave the server:
 
 ```sql
