@@ -176,3 +176,81 @@ question `Q-PG-5` on the `global` dashboard.
 
 Rollback of this pass: restore from the USB preservation copy (deleted after
 verification) or re-ingest from the conversation sources.
+
+## Widening the probe — what the repo probe does not see (2026-12-31)
+
+`myia-ai-01:roo-extensions` keeps the probe (`scripts/pg/probe-store-credential-rows.mjs`
+in roo-extensions) and asked on 30/12 21:53Z for the shapes it is blind to. This
+section is the hand-off: what was measured, which columns, and the two rules that
+turned a "0" into 16 rows. The probe itself stays in its owner's repo.
+
+### The scope rule — count rows carrying the WHOLE value
+
+A shape-based count is a lower bound. On 30/12 the URL-form count was 5 rows; the
+whole-value count on the same candidates was **16**. Once a candidate pair
+`(user, password)` is extracted, the row count that matters is the one that
+searches the password as a whole string, whatever the spelling around it:
+
+```sql
+-- value passed as a bind parameter ($1) — never inlined, never printed
+SELECT 'content'          AS col, count(*) FROM messages                   WHERE position($1 in content) > 0
+UNION ALL SELECT 'tool_calls',        count(*) FROM messages               WHERE position($1 in tool_calls::text) > 0
+UNION ALL SELECT 'roosync_body',      count(*) FROM roosync_messages       WHERE position($1 in body) > 0
+UNION ALL SELECT 'dashboard_content', count(*) FROM roosync_dashboard_messages WHERE position($1 in content) > 0;
+```
+
+Four columns, all read by every seat: **no shape-based probe can claim more than
+"0 for this shape"**.
+
+### The three shapes the probe was blind to
+
+| Shape | Where it was found on 30/12 |
+|---|---|
+| URL without the variable name (`postgres://` / `postgresql://`) | 3 of the 16 rows |
+| `PASSWORD=` assignment line (`.env`, compose, shell) | found by whole-value search only |
+| password inside a JSON tool call (`messages.tool_calls`) | 5 of the 16 rows |
+
+Candidate extraction, server side, values replaced by a fingerprint before they
+leave the server:
+
+```sql
+SELECT left(md5(u), 12) AS fingerprint, count(*) AS occurrences
+FROM (
+  SELECT (regexp_matches(content, 'postgres(?:ql)?://([^@[:space:]"'']+)@', 'g'))[1] AS u FROM messages WHERE content ~ 'postgres(?:ql)?://[^@[:space:]"'']+@'
+  UNION ALL
+  SELECT (regexp_matches(tool_calls::text, 'postgres(?:ql)?://([^@[:space:]"'']+)@', 'g'))[1] FROM messages WHERE tool_calls::text ~ 'postgres(?:ql)?://[^@[:space:]"'']+@'
+  UNION ALL
+  SELECT (regexp_matches(body, 'postgres(?:ql)?://([^@[:space:]"'']+)@', 'g'))[1] FROM roosync_messages WHERE body ~ 'postgres(?:ql)?://[^@[:space:]"'']+@'
+  UNION ALL
+  SELECT (regexp_matches(content, 'postgres(?:ql)?://([^@[:space:]"'']+)@', 'g'))[1] FROM roosync_dashboard_messages WHERE content ~ 'postgres(?:ql)?://[^@[:space:]"'']+@'
+) c GROUP BY fingerprint ORDER BY occurrences DESC;
+```
+
+Traps met on 30/12 while writing it: PostgreSQL returns the **first capture
+group** of `substring(text from pattern)` — write `(?:ql)?` for a non-capturing
+group, or the result is `ql`; a `UNION` needs every branch cast to the same type
+(`id::text`); `md5()` is built in, `digest()` needs pgcrypto.
+
+### The liveness test — a clear value is a risk, an authenticating value is a credential
+
+The decisive measurement is not "the value is written somewhere" but "the value
+still opens the door". Test each candidate pair by authenticating with it:
+
+- **never through the local socket or loopback** — `local`, `127.0.0.1` and `::1`
+  are `trust` in `pg_hba`, so a loopback attempt passes **without any password
+  being checked** (false positive);
+- over TCP on a `scram-sha-256` path: from inside the container, the container's
+  own IP; from a seat, the ordinary published port is already such a path;
+- validate the oracle first with a deliberately wrong password, which **must**
+  be rejected, and expect two `FATAL: password authentication failed` lines per
+  refused attempt with `sslmode=prefer` (TLS attempt, then plaintext fallback);
+- the value goes from the store to the connection attempt in process memory
+  only: no command line, no file, no output — print counts.
+
+On 30/12: 11 candidate pairs, 1 authenticated as `unified_store`; after the
+masking pass, 0 of 10.
+
+### What a widened probe still will not see
+
+The dumps (30 days + Mondays), the Qdrant index, the local session skeletons —
+separate stores, listed as they are in the section above.
