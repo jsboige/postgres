@@ -175,3 +175,135 @@ throwaway database before the production store, whatever its mode.
 While the copy exists: reload its three CSVs (`--mode load` on a throwaway, then update the
 production rows from it) — or re-ingest the conversations from their sources: the store is a
 derived index.
+
+---
+
+## Second pass — 2026-12-31 (the coordinator's masker, four tables, attachments)
+
+Requested by `myia-ai-01:roo-extensions` (DM `ai01rx-pg-5917-287-lignes-20261231`, 17:19:47Z; issue
+comment of 16:20Z): **287 rows / 328 occurrences** — `messages` 147 (63 conversations, 158 occ.),
+`roosync_messages` 59 (all archived, 86 occ.), `roosync_dashboard_messages` 2 (archived, 3 occ.),
+`roosync_attachments` 79 (81 occ., `payload`). Files handed over: `rows-5917b.json` (ids, column
+names), `prints-5917b.txt` (14 names, lengths, SHA-256), `mask-rows-lib.mjs`, `store25-verify.mjs`.
+Same decision of the maintainer, same procedure as 29/12.
+
+### What changed in the tool (v2)
+
+- **The window reader** (`mask-by-fingerprint-06-fw.sql`) is a port of the coordinator's
+  `maskText`: tokens = maximal runs of at least 12 characters outside the JS `\s` set and outside
+  `"'\,;<>{}()|`, then a sliding window of each fingerprint's exact length compared by SHA-256;
+  longest match wins at a position, the walk jumps over the match, the marker is `<masqué:NAME>`.
+  JS `\s` is built with `chr()`: it has U+00A0 and U+FEFF, which PostgreSQL's `\s` does not.
+- **The forms reader** (`-03-funcs.sql`, unchanged) stays as the independent verifier: after the
+  apply both readers must be blind (guards 4 and 4b). `mask-rows-lib.ref.mjs` is the coordinator's
+  library, verbatim, with an attribution header — the reference of the differential test.
+- **Four tables**: `roosync_attachments` joins. Its payload is masked as text (`fw_text_bytea`
+  raises a fixed message on a payload that is not UTF-8), then `size = octet_length(payload)` and
+  `sha256 = sha256(payload)` (lower hex) are recomputed, and the `attachment_refs[].sizeBytes` of
+  the messages that point to a masked attachment are rewritten with the new size (guard 6).
+- `--expect M,R,D,A`; `rows_to_scope.py` writes every carrier column of a row (a superset of the
+  columns the scanner named); the hash-file format is `<name> <length> <sha256>`.
+- **Differential test before any write** (`mask-by-fingerprint-selftest-fw.{mjs,py}`): 5 fake
+  values, 15 cases (alone, glued to a prefix, `.env` line, JSON, two glued, inside a longer token,
+  next to accents, between tabs, 16-char value, prefix + long value at the same position, no
+  value, repeated, short token, at the end, alone on a line) — text hash, count and names
+  identical to the JS reference: **15/15, 16 occurrences**, reproducible on a throwaway PG 18.7.
+
+### The scope measured before the write (read-only, both readers)
+
+| Table | rows in scope | rows carrying a value | occurrences (window) | forms reader (rows) |
+|---|---|---|---|---|
+| `messages` | 147 | 147 | 158 | 146 |
+| `roosync_messages` | 59 | 59 | 86 | 59 |
+| `roosync_dashboard_messages` | 2 | 2 | 3 | 2 |
+| `roosync_attachments` | 79 | 79 | 81 | 79 |
+
+The coordinator's numbers are confirmed row for row and occurrence for occurrence (147/158,
+59/86, 2/3, 79/81). **One occurrence of `QDRANT_API_KEY` in `messages` is found by the window
+reader and not by the forms reader** (24 rows against 23): a real occurrence the scanner's regexes
+do not see. The window reader is the masker; the forms reader is the verifier.
+
+**The same pass also masked a second dossier** (my own finding, #5195): the live shared password
+of `unified_store` was back in clear in **7 `roosync_attachments.payload`** — a carrier column the
+passes of 23/12 and 30/12 did not read. Its fingerprint (`UNIFIED_STORE_PASSWORD`, 40, SHA-256)
+was computed locally from `myia_postgres/.env` and never printed; its 7 rows joined the scope.
+
+**The scope was widened to the rows the apply touches**: 380 rows = the 287 of the coordinator
++ 7 attachments (#5195) + 86 `roosync_messages` that reference a scope attachment (they carry no
+value; only `attachment_refs[].sizeBytes` is rewritten). Guard 2 recounts rows carrying a value,
+so the 86 messages do not change the announced numbers.
+
+| Table | rows in scope (widened) | rows carrying a value | occurrences |
+|---|---|---|---|
+| `messages` | 147 | 147 | 158 |
+| `roosync_messages` | 145 | 59 | 86 |
+| `roosync_dashboard_messages` | 2 | 2 | 3 |
+| `roosync_attachments` | 86 | 86 | 88 |
+| **total** | **380** | 294 | **335** |
+
+Conventions of the 86 attachments: 86/86 `size = octet_length(payload)`, 86/86 `sha256`; 86
+references to a scope attachment, 0 stale. `--expect 147,59,2,86`.
+
+### Rehearsal (throwaway PostgreSQL 18.7, production schema, the copy loaded)
+
+`rehearse-mask-by-fingerprint.sh` (throwaway, no published port) → schema of the four tables
+(`mask-by-fingerprint-rehearsal-schema.sql`) → `--mode load` of the preservation copy → check →
+apply → check → journal. **It failed first, and that was its value**: `column reference "e" is
+ambiguous` — the PL/pgSQL block declared `e record` and the reference update used `e` as a SQL
+alias; the transaction aborted, nothing changed. The variable is now `ex`, the aliases `el`; the
+rehearsal was replayed green: load 147/2/145/86, recount in transaction 147/59/2/86, `masked:
+messages 147, roosync_messages 59, roosync_dashboard_messages 2, roosync_attachments 86`,
+`references updated: 86 row(s)`; after: 0 row carrying a value and 0 occurrence in every table,
+86/86/86 conventions, 86 references 0 stale, journal of the throwaway: 0 suspicious line.
+
+### Production apply (2026-12-31 19:26:27Z → 19:26:41Z, one transaction, `store_admin`)
+
+`--mode apply --expect 147,59,2,86 --allow-production`, exit 0:
+
+| Table | masked rows | occurrences | after |
+|---|---|---|---|
+| `messages` | 147 | 158 | **0** |
+| `roosync_messages` | 59 | 86 | **0** |
+| `roosync_dashboard_messages` | 2 | 3 | **0** |
+| `roosync_attachments` | 86 | 88 | **0** |
+
+`references updated: 86 row(s)`; 86/86/86 conventions; 86 references, 0 stale. No row deleted,
+inserted or emptied.
+
+**Independent check by whole value**: the `position()` scan of the shared password over the seven
+carrier columns reads 0 everywhere after (7 before, in `roosync_attachments.payload`); the admin
+password reads 0 before and after. A different mechanism from the hashing.
+
+**Preservation copy**: `F:\Backups\postgres-masking\2026-12-31-5917b\` (4 CSV, 451 580 bytes:
+`messages.csv` 67 179, `roosync_dashboard_messages.csv` 2 978, `roosync_messages.csv` 258 774,
+`roosync_attachments.csv` 128 649), USB leg only, copied 19:24:50Z. **Removed by name at 19:29Z**
+once the recount read 0, then the two empty directories.
+
+Posted on the issue, counts only: `[BEFORE]` comment `8263431294` (19:24:33Z) and a one-line
+correction of its timestamp (`8263433018`), `[AFTER]` comment `8263499067` (19:27:54Z). DM
+`pg-5917b-done-20261231T1928Z` to `myia-ai-01:roo-extensions`.
+
+### What the second pass does not cover
+
+Dumps, Qdrant index, archives, source transcripts, base64 / URL-encoded forms, the attachment
+`07c337e4…` of the store (the maintainer's pending `Q-B64-PIECE`), other seats' keys with no
+fingerprint. And the shared password is still valid: only `#5072` geste 5 (retiring `unified_store`)
+closes that, `Q-PG-5`.
+
+### Lessons of the measurement (a value never on a command line)
+
+- **`psql`'s `\bind '<value>'` does not preserve the value** (leading dash, space, quote,
+  backslash): the value searched was not the one believed and the count was wrong. The value now
+  travels as CSV `\copy` data into a session TEMP table and is read as a column — never in the SQL
+  text, so no conversion error can echo it.
+- `printf "\\bind …"`: `printf` reads `\b` as a backspace, the meta-command becomes SQL, and the
+  server's error echoes the line (measured on fake values on a throwaway). A backslash goes
+  through `%s`.
+- `\g` after a statement already ended by `;` re-executes it (then fails on `$1` absent).
+- `regexp_split_to_array(t, '(…|…)')` does not return the captured token; split without a capture
+  group and take the tokens from `regexp_matches(…, 'g')`.
+- `out` is a reserved word in PL/pgSQL (`RETURNS TABLE(out …)`).
+- `SET default_transaction_read_only = on` refuses `CREATE TEMP TABLE`: create the temp table and
+  load it first, freeze the session after.
+- A CSV `\copy` of a raw text holding a newline breaks the record: the self-test transports its
+  cases in base64.

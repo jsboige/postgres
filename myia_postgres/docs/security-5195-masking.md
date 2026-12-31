@@ -263,3 +263,28 @@ masking pass, 0 of 10.
 
 The dumps (30 days + Mondays), the Qdrant index, the local session skeletons —
 separate stores, listed as they are in the section above.
+
+## Third pass — 2026-12-31 19:26Z (the shared password was back, in 7 attachment payloads)
+
+The widened probe of 31/12 (seven carrier columns, whole-value `position()` of the live password,
+read-only, the value carried as CSV `\copy` data into a session TEMP table, never in the SQL text)
+found the **live shared `unified_store` password in 7 `roosync_attachments.payload`** — a carrier
+column the passes of 23/12 and 30/12 did not read (they covered four columns: `messages.content`,
+`messages.tool_calls`, `roosync_messages.body`, `roosync_dashboard_messages.content`). The six
+other columns read 0; the admin password (`store_admin`) read 0 everywhere, before and after.
+
+Masked in the **same transaction** as the #5917 second pass (2026-12-31 19:26:27Z → 19:26:41Z,
+one transaction, UPDATE only, exact count or ROLLBACK): 86 attachments masked in all (79 of #5917
++ these 7), `size` and `sha256` recomputed on each, the 7 referencing messages'
+`attachment_refs[].sizeBytes` rewritten with the new size; after: whole-value scan 0 in all seven
+columns. The 7 rows are intact — the value became `<masqué:UNIFIED_STORE_PASSWORD>`, no row was
+deleted.
+
+The fingerprint (`UNIFIED_STORE_PASSWORD`, length 40, SHA-256) was computed locally from
+`myia_postgres/.env` and never printed; the tool compares only names, lengths and hashes (the
+candidates are cut and hashed inside the server). Rehearsed on a throwaway PG 18.7 before the
+write, with the same files; the copy of preservation on the USB leg was removed by name after the
+recount. Dossier and guards: `security-5917-masking.md`, "Second pass — 2026-12-31".
+
+The password is still valid: masking the store does not change it. `#5072` geste 5 (retiring the
+shared role) is what closes the exposure — `Q-PG-5` on the `global` dashboard, due 02/01.
