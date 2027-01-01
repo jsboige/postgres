@@ -860,8 +860,8 @@ changent » ⇒ le `sslmode` de chaque siège reste celui d'aujourd'hui.
 
 ### Suite
 
-- Sièges de ce soir : po-2024 (20:11Z), po-2026 (21:11Z), po-2028 (repli 22:11Z) — rôles créés, valeurs en
-  attente du « oui » de chaque siège.
+- Sièges de ce soir : **po-2024 fait** (dépôt 21:21Z, bascule prouvée 21:52Z, nettoyage 21:53Z) ; po-2026 (21:11Z) a
+  confirmé son préalable mais **demande d'attendre** ; po-2028 (repli 22:11Z) sans réponse.
 - 02/01, cycle de 06:53Z : rôles de po-2027, web1, web2, po-2023 (répétition déjà faite pour les quatre noms),
   tirs uniques de dépôt et de vérification.
 - Après le dernier siège : geste 3 (plafond `pg_hba` ; `hostssl` seulement après que l'adresse d'ai-01 porte son
@@ -870,3 +870,35 @@ changent » ⇒ le `sslmode` de chaque siège reste celui d'aujourd'hui.
 - 01/01 20:43Z (tir unique) : aucun « oui » reçu — les trois DM du 19:04Z sont **non lus** par les trois sièges ;
   po-2024 (fenêtre ouverte depuis 20:11Z) 11 sessions étiquetées sous le compte partagé, po-2026 11, po-2028 0 ;
   **0 session sous les trois rôles nouveaux** ; 0 pièce d'identifiants dans le store ; **rien déposé**.
+
+### 01/01 21:21–21:53Z — po-2024 : dépôt, bascule, preuve, nettoyage (siège 1 sur 7)
+
+- **Préalable** : « oui » reçu à 20:43Z (`msg-20270101T204305-pbvxzj`, mesuré côté siège : `df31eff0` ancêtre de HEAD,
+  pré-vol à 0), confirmé à 21:11Z. Fenêtre 20:11Z–22:11Z.
+- **Dépôt à 21:21Z** : message `pg-5072-po2024-remise-20270101T2121Z`, pièce `b6d2af9d-…` (291 o, `PGUSER` +
+  `PGPASSWORD` seulement), `destruct_after: 2h` (expire 02/01 00:21Z), **destruction à la lecture désactivée** (#6040).
+- **Bascule annoncée à 21:43Z** ; **prouvée côté serveur à 21:52Z** : 1 session sous
+  `seat.myia-po-2024.roo-extensions` (ouverte 21:51:59Z) et **0 session étiquetée `myia-po-2024` sous
+  `unified_store`** (9 avant la bascule, 11 à 20:41Z).
+- **Nettoyage à 21:53Z** : `attachments_delete` sur la pièce (ligne supprimée, vérifiée 0), `rm -f` du fichier local
+  (2 fichiers restants dans `.tmp\step2-chain\`), ACK au siège (`pg-5072-po2024-preuve-20270101T2154Z`), commentaire
+  #5072 `8291816964`.
+
+**Correction de procédure apportée par le siège** — à appliquer aux sièges suivants : `UNIFIED_STORE_PG_URL` est lue
+au démarrage du processus (`reader-factory.ts:30`) et n'est pas dans la liste des clés rechargeables (`config-reload.ts`)
+— au `reload`, la clé sort en `skippedKeys`. **Un rechargement ne suffit pas** : il faut relancer les serveurs RSM
+de la machine (le siège l'a fait par `Stop-Process`, sans élévation ; le client les a relancés au premier appel
+d'outil). Mon DM de 19:04Z disait « recharge » : corrigé dans les DM envoyés à po-2026 (`pg-5072-po2026-note-…`) et
+po-2028 (`pg-5072-seat-po2028-note-…`). Seule la ligne `UNIFIED_STORE_PG_URL` a été modifiée, avec sauvegarde hors
+dépôt avant écriture ; l'adresse garde son `sslmode`.
+
+**Contrôle des pièces dans le store — critère corrigé** : la ligne de pièce porte `uploader_machine = 'myia-ai-01'` et
+un `uploader_workspace` **vide** ; filtrer sur `uploader_workspace = 'postgres'` renvoyait donc 0 même quand une pièce
+existait. Bon critère : `filename LIKE 'seat-%'` (avec `uploader_machine = 'myia-ai-01'`). Appliqué au tir de 00:22Z,
+avant le dump de 01:33Z.
+
+**TLS — mesure indépendante à 21:52Z** (joint `pg_stat_activity` × `pg_stat_ssl`) : **0 session client sans TLS** ;
+seule ma session d'administration `psql`, en clair par la socket locale du conteneur, n'est pas concernée par une
+règle `host`. L'option `sslmode=no-verify` a été posée par `myia-ai-01:roo-extensions` dans l'adresse d'ai-01 à
+21:28Z (une ligne modifiée) ; sa mesure de 21:50:13Z (20 sessions d'ai-01, toutes en TLS) est confirmée, y compris
+pour les sessions sans nom d'application.
