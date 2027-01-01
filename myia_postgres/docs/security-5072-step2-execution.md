@@ -818,14 +818,35 @@ po-2028 tient 11 sessions étiquetées sous `unified_store`.
   supprime pas, mesuré le 29/12) ; `rm` isolé du fichier local ; commentaire #5072. **Aucune pièce d'identifiants
   dans `roosync_attachments` au moment du dump de 01:33Z** — à vérifier avant.
 
-### TLS — réponse mesurée (question du coordinateur, 31/12)
+### TLS — réponse mesurée (question du coordinateur, 31/12) — **proposition retirée le 01/01 19:57Z**
 
 À 19:04Z, `pg_stat_ssl` : **toutes les sessions des sièges distants sont en TLS** (32 : po-2025 13, po-2026 12,
 po-2027 4, web1 1, web2 2) ; les 21 sessions d'ai-01 n'y sont pas (boucle locale). Le serveur **accepte pourtant
 une connexion sans TLS depuis n'importe où** : règle distante `host all all all scram-sha-256` (`pg_hba.conf`
-ligne 128), valeur par défaut de l'image — pas une décision. L'exiger = `hostssl` (à répéter sur jetable ;
-rechargement sans coupure des sessions ouvertes), réglage à faire vivre dans la configuration du conteneur pour
-survivre au geste 6. **Proposition faite** : le plier dans le geste 3, après annonce — aucun geste ce cycle.
+ligne 128), valeur par défaut de l'image — pas une décision.
+
+**Correction du 01/01 19:57Z (mesure du coordinateur `myia-ai-01:roo-extensions`, client `pg` 8.21.0, depuis
+ai-01) : `hostssl` seul couperait toutes les sessions d'ai-01.** Sans option dans l'adresse : connexion **sans
+TLS** ; avec `sslmode=no-verify` : TLS 1.3 ; avec `sslmode=require` ou `verify-full` : **refus**
+(`DEPTH_ZERO_SELF_SIGNED_CERT`, certificat auto-signé). `hostssl` seul = le client d'ai-01 continue de demander
+sans TLS et le serveur refuse. **Ma proposition du 19:20Z (« le plier dans le geste 3 ») est retirée en l'état** :
+j'avais écrit que les sessions d'ai-01 « passeraient alors en TLS », sans l'avoir mesuré.
+
+**Ordre retenu** : (1) l'adresse de chaque siège porte son option (déjà le cas des sièges distants d'après
+`pg_stat_ssl`) ; (2) l'adresse d'ai-01 est modifiée par `myia-ai-01:roo-extensions` dans le `.env` du serveur —
+**avant le cycle du 03/01 06:53Z** ; je lis `pg_stat_ssl` à chaque cycle à partir du 02/01 06:53Z et je donne le
+compte des sessions d'ai-01 sans TLS ; (3) `hostssl`, annoncé, **après** que les sept sièges ont leur compte et que
+`pg_stat_ssl` ne montre plus aucune session d'ai-01 sans TLS — au plus tôt au cycle du **03/01 06:53Z**, sinon d'un
+cycle plus tard. Le plafond `pg_hba` (geste 3) se pose **sans** `hostssl` tant que la condition (3) n'est pas
+remplie ; retrait du compte partagé (geste 5) au plus tard le 04/01. `no-verify` chiffre sans prouver l'identité
+du serveur : un certificat vérifiable par les clients est une étape séparée, rien ne l'y force. Réglage à faire
+vivre dans la configuration du conteneur pour survivre au geste 6, à répéter sur jetable avant application
+(rechargement sans coupure des sessions ouvertes). **Aucun geste serveur de ce cycle.**
+
+**Ce soir et demain, rien ne change pour les sièges** : les trois fichiers ne portent que `PGUSER` et
+`PGPASSWORD` (noms de variables lus le 01/01 20:41Z, aucune valeur affichée) ; le DM du 19:04Z demande de réécrire
+la ligne `UNIFIED_STORE_PG_URL` « même forme que ta ligne actuelle ; seuls l'identifiant et le mot de passe
+changent » ⇒ le `sslmode` de chaque siège reste celui d'aujourd'hui.
 
 ### Erreurs de la lane au journal serveur pendant ce cycle (lecture seule, sans effet)
 
@@ -843,5 +864,9 @@ survivre au geste 6. **Proposition faite** : le plier dans le geste 3, après an
   attente du « oui » de chaque siège.
 - 02/01, cycle de 06:53Z : rôles de po-2027, web1, web2, po-2023 (répétition déjà faite pour les quatre noms),
   tirs uniques de dépôt et de vérification.
-- Après le dernier siège : geste 3 (plafond `pg_hba`, avec la proposition `hostssl`), geste 5 (retrait de
+- Après le dernier siège : geste 3 (plafond `pg_hba` ; `hostssl` seulement après que l'adresse d'ai-01 porte son
+  option et que `pg_stat_ssl` ne montre plus de session d'ai-01 sans TLS), geste 5 (retrait de
   `unified_store`), geste 6 (recréation + rétention du journal).
+- 01/01 20:43Z (tir unique) : aucun « oui » reçu — les trois DM du 19:04Z sont **non lus** par les trois sièges ;
+  po-2024 (fenêtre ouverte depuis 20:11Z) 11 sessions étiquetées sous le compte partagé, po-2026 11, po-2028 0 ;
+  **0 session sous les trois rôles nouveaux** ; 0 pièce d'identifiants dans le store ; **rien déposé**.
