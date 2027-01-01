@@ -733,3 +733,115 @@ seul » ne tient pas. Hors de cette lane : aucun fichier touché.
      **4 h**, avec l'heure de début du cycle du siège annoncée avant l'ouverture.
 - **Reste** : gestes 3 (plafond `pg_hba`), 5 (retrait de `unified_store`), 6 (recréation du conteneur + rétention
   du journal) ; 7 sièges de la flotte restent sur le compte partagé `unified_store`. Échéance 02/01/2027.
+
+## 01/01/2027 — la chaîne des sept sièges restants (ordre du coordinateur)
+
+### Décision et annonce
+
+- Réponse du coordinateur à Q-SEAT-SUIVANT (DM `rx-5072-seat-order-20270101`, 11:10Z ; #5072 `8278640479`) :
+  **(a), siège par siège** — fenêtre = passe d'exécuteur du siège (UTC), repli le soir même ou le lendemain matin
+  selon le siège : po-2028 01/01 12:11 / 22:11 · po-2024 01/01 20:11 / 02/01 10:11 · po-2026 01/01 21:11 / 02/01
+  11:11 · po-2027 02/01 11:41 / 21:41 · web1 02/01 12:41 / 22:41 · web2 02/01 13:11 / 23:11 · po-2023 02/01 19:41 /
+  03/01 09:41. Échéance du geste 5 **reportée du 02/01 au 04/01**. Un siège qui rate sa fenêtre prend son repli
+  avec une valeur neuve et ne bloque pas le suivant ; seul arrêt de la chaîne : un siège basculé dont le lecteur
+  ou l'écrivain échoue (il remet sa ligne précédente, recharge, et la lane le dit au coordinateur avant le siège
+  suivant). Preuve par siège, côté serveur : au moins 1 session sous son rôle (`usename`), 0 session du siège sous
+  `unified_store`.
+- **Fenêtre principale de po-2028 (12:11Z) non servie** : la lane ne s'éveille qu'à ses cycles (06:53Z / 18:53Z) et
+  l'ordre est arrivé à 11:10Z. Une fenêtre demande au moins un cycle (12 h) de préavis pour être servie ; les dépôts
+  et les vérifications hors cycle sont portés par des tirs uniques liés à la session.
+- `Q-PG-5` close sur le `global` à 19:21Z (décision du coordinateur sous la délégation du 23/12) ; bloc épinglé
+  retiré.
+- Annonces de la lane : `pg-5072-chain-prep-20270101T1913Z` (posté vers 19:11Z — en-tête avancé de 2 min, corrigé
+  par `pg-5072-chain-roles-20270101T1916Z`), #5072 `8288928328`.
+
+### Répétition sur conteneur jetable — `rehearse-create-seat-role.sh` (nouveau)
+
+Un seul jetable (`postgres:18-trixie`, superutilisateur `store_admin` à mot de passe aléatoire passé par
+l'environnement, port 56000 publié), schéma de production par `pg_dump --schema-only` (24 128 octets, 11 tables),
+`store_fleet` et `unified_store` créés avant la restauration (le dump porte les GRANT au groupe), puis pour chaque
+nom de siège : `--check --store-in` (exit 0) → création (exit 0, 9 preuves, ligne de remise) → `--remove` (exit 0)
+→ rôle absent ; `--remove-group` (exit 0) à la fin. Jetable, fichiers et dossier détruits par un `trap`.
+
+- **Les sept noms en un passage** (19:07–19:09Z) : exit 0 à chaque étape ; revalidé sur un nom après correction du
+  compteur de preuves (19:14Z).
+- **Piège de port** : `55453` puis `55452` (celui du 26/12) refusés — « An attempt was made to access a socket in a
+  way forbidden by its access permissions » : Hyper-V garde des plages de côté (`netsh interface ipv4 show
+  excludedportrange protocol=tcp` ; mesuré 01/01 : 55364–55863). Port par défaut 56000 ; la ligne d'échec le dit.
+- **L'outil décide chaque preuve sur le code de sortie seul** et n'imprime une ligne `PASS` que pour la remise ;
+  ses preuves s'impriment en `PROOF |` (ne pas lire « 1 ligne PASS » comme « une seule preuve »).
+
+### `--check` puis geste sur la production (19:10–19:12Z)
+
+- ACL du dossier des valeurs resserrée avant (`D:\postgres\.tmp\step2-chain`, vide ; dry-run posté vers 19:11Z) :
+  `icacls … /inheritance:r /grant:r "MYIA-AI-01\MYIA:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`, RC 0, relu : MYIA et
+  Système seuls en contrôle intégral. Retour arrière : `icacls … /reset`.
+- `--check` des trois sièges du soir (19:10:39–19:10:47Z) : exit 0 chacun — rôle absent, 11 tables, plafond
+  **non installé** donc création **sans** `--list-in-hba` (l'outil refuse `--list-in-hba` quand le plafond n'est
+  pas là).
+- Geste, pour chaque siège (sans coupure — création de rôle seulement) :
+
+```
+bash myia_postgres/scripts/security/create-seat-role.sh \
+  --seat myia-po-2024.roo-extensions \
+  --store-in D:/postgres/.tmp/step2-chain/seat-myia-po-2024.roo-extensions.env \
+  --container postgres_production --host-port 5433 --allow-production
+```
+
+| Siège | Rôle | Créé | Preuves | Valeur |
+|---|---|---|---|---|
+| `myia-po-2024` | `seat.myia-po-2024.roo-extensions` | 19:11:51Z | 9, exit 0 | 291 octets |
+| `myia-po-2026` | `seat.myia-po-2026.roo-extensions` | 19:12:01Z | 9, exit 0 | 291 octets |
+| `myia-po-2028` | `seat.myia-po-2028.roo-extensions` | 19:12:11Z | 9, exit 0 | 291 octets |
+
+### Parité mesurée avec le rôle du pilote (lecture seule, 19:13Z)
+
+44 droits DML vrais (4 × 11 tables), TRUNCATE 0, écart 0 dans les deux sens, pour les trois ; 3 séquences (USAGE
+et SELECT) ; 1 fonction exécutable ; même forme (`super=false createdb=false createrole=false replication=false
+bypassrls=false login=true`, membre de `store_fleet` seul) ; schéma `public` USAGE oui / CREATE non ; base CONNECT
+et TEMP ; 0 réglage par rôle ; 0 ACL par défaut nommée. Sessions : 0 sous les trois nouveaux rôles ; à 19:13Z,
+po-2028 tient 11 sessions étiquetées sous `unified_store`.
+
+### Remise des valeurs — protocole de la chaîne
+
+- **Préalable** (condition du 27/12, #5845) : roo-extensions#5849 (`df31eff0`) dans le checkout du siège — « oui /
+  non » demandé par DM à chaque siège (`pg-5072-seat-<siège>-prealable-20270101T1906Z`, posés à 19:04Z, amendés à
+  19:19:48Z). **Sans « oui » reçu pendant la fenêtre du siège, rien n'est déposé** et le siège passe à son repli.
+- **Dépôt** : pièce jointe à usage unique dans le canal privé `machine:roo-extensions` du siège — `destruct_after:
+  2h`, destruction à la lecture par le siège, 1ʳᵉ ligne `[GARDE]`, aucune valeur dans le corps. L'ordre du
+  coordinateur dit « dans les 60 minutes avant la fenêtre » ; en pratique le siège ne répond qu'à sa passe, donc
+  **la pièce est déposée dès le « oui », à n'importe quel moment de la fenêtre** (2 h de vie à partir du dépôt).
+- **Côté siège** : `attachments_get` **avec `targetPath`**, jamais l'affichage en ligne (la valeur partirait dans la
+  conversation du siège, puis dans le store — #5917, `Q-B64-PIECE`) ; **avant** `mark_read` ; ligne
+  `UNIFIED_STORE_PG_URL` réécrite sans `application_name` ; rechargement du RSM ; annonce.
+- **Après la bascule** : preuve sur `usename` ; `attachments_delete` si la ligne est encore là (la lecture ne la
+  supprime pas, mesuré le 29/12) ; `rm` isolé du fichier local ; commentaire #5072. **Aucune pièce d'identifiants
+  dans `roosync_attachments` au moment du dump de 01:33Z** — à vérifier avant.
+
+### TLS — réponse mesurée (question du coordinateur, 31/12)
+
+À 19:04Z, `pg_stat_ssl` : **toutes les sessions des sièges distants sont en TLS** (32 : po-2025 13, po-2026 12,
+po-2027 4, web1 1, web2 2) ; les 21 sessions d'ai-01 n'y sont pas (boucle locale). Le serveur **accepte pourtant
+une connexion sans TLS depuis n'importe où** : règle distante `host all all all scram-sha-256` (`pg_hba.conf`
+ligne 128), valeur par défaut de l'image — pas une décision. L'exiger = `hostssl` (à répéter sur jetable ;
+rechargement sans coupure des sessions ouvertes), réglage à faire vivre dans la configuration du conteneur pour
+survivre au geste 6. **Proposition faite** : le plier dans le geste 3, après annonce — aucun geste ce cycle.
+
+### Erreurs de la lane au journal serveur pendant ce cycle (lecture seule, sans effet)
+
+1. 19:12:57Z `column d.defaclroles does not exist` — la colonne est `defaclrole` (rôle propriétaire des ACL par
+   défaut) ; les bénéficiaires sont dans `defaclacl`, à lire par `aclexplode()`.
+2. 19:13:11Z `"pg_toast_16385" is not a sequence` — `has_sequence_privilege(…, s.oid, …)` appelé sur une classe
+   filtrée par `relkind = 'S'` : le planificateur a évalué la fonction avant le filtre. Lire `pg_sequences` (vue qui
+   ne contient que des séquences) et la forme texte du nom.
+3. Le linter `sql_precheck.py` a retenu un `GROUP BY 1,2,3` (agrégat numéroté) avant tout envoi — attendu ; il ne
+   voit ni les noms de colonnes ni l'ordre d'évaluation des prédicats.
+
+### Suite
+
+- Sièges de ce soir : po-2024 (20:11Z), po-2026 (21:11Z), po-2028 (repli 22:11Z) — rôles créés, valeurs en
+  attente du « oui » de chaque siège.
+- 02/01, cycle de 06:53Z : rôles de po-2027, web1, web2, po-2023 (répétition déjà faite pour les quatre noms),
+  tirs uniques de dépôt et de vérification.
+- Après le dernier siège : geste 3 (plafond `pg_hba`, avec la proposition `hostssl`), geste 5 (retrait de
+  `unified_store`), geste 6 (recréation + rétention du journal).
