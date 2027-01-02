@@ -808,12 +808,13 @@ po-2028 tient 11 sessions étiquetées sous `unified_store`.
   non » demandé par DM à chaque siège (`pg-5072-seat-<siège>-prealable-20270101T1906Z`, posés à 19:04Z, amendés à
   19:19:48Z). **Sans « oui » reçu pendant la fenêtre du siège, rien n'est déposé** et le siège passe à son repli.
 - **Dépôt** : pièce jointe à usage unique dans le canal privé `machine:roo-extensions` du siège — `destruct_after:
-  2h`, destruction à la lecture par le siège, 1ʳᵉ ligne `[GARDE]`, aucune valeur dans le corps. L'ordre du
+  2h`, destruction à la lecture par le siège — **désactivée depuis #6040 (serveur d'ai-01, 01/01 00:14Z) : la ligne reste jusqu'à mon `attachments_delete`** —, 1ʳᵉ ligne `[GARDE]`, aucune valeur dans le corps. L'ordre du
   coordinateur dit « dans les 60 minutes avant la fenêtre » ; en pratique le siège ne répond qu'à sa passe, donc
   **la pièce est déposée dès le « oui », à n'importe quel moment de la fenêtre** (2 h de vie à partir du dépôt).
 - **Côté siège** : `attachments_get` **avec `targetPath`**, jamais l'affichage en ligne (la valeur partirait dans la
   conversation du siège, puis dans le store — #5917, `Q-B64-PIECE`) ; **avant** `mark_read` ; ligne
-  `UNIFIED_STORE_PG_URL` réécrite sans `application_name` ; rechargement du RSM ; annonce.
+  `UNIFIED_STORE_PG_URL` réécrite sans `application_name` ; **relance des serveurs RSM** (un `reload` ne suffit
+  pas, mesure po-2024 du 01/01) ; annonce.
 - **Après la bascule** : preuve sur `usename` ; `attachments_delete` si la ligne est encore là (la lecture ne la
   supprime pas, mesuré le 29/12) ; `rm` isolé du fichier local ; commentaire #5072. **Aucune pièce d'identifiants
   dans `roosync_attachments` au moment du dump de 01:33Z** — à vérifier avant.
@@ -838,7 +839,7 @@ j'avais écrit que les sessions d'ai-01 « passeraient alors en TLS », sans l'a
 compte des sessions d'ai-01 sans TLS ; (3) `hostssl`, annoncé, **après** que les sept sièges ont leur compte et que
 `pg_stat_ssl` ne montre plus aucune session d'ai-01 sans TLS — au plus tôt au cycle du **03/01 06:53Z**, sinon d'un
 cycle plus tard. Le plafond `pg_hba` (geste 3) se pose **sans** `hostssl` tant que la condition (3) n'est pas
-remplie ; retrait du compte partagé (geste 5) au plus tard le 04/01. `no-verify` chiffre sans prouver l'identité
+remplie ; retrait du compte partagé (geste 5) au plus tard le 04/01 — **remplacé le 01/01 23:04Z par la décision (b) : le retrait attend le dernier siège basculé, aucun siège n'est coupé**, voir la section de nuit plus bas). `no-verify` chiffre sans prouver l'identité
 du serveur : un certificat vérifiable par les clients est une étape séparée, rien ne l'y force. Réglage à faire
 vivre dans la configuration du conteneur pour survivre au geste 6, à répéter sur jetable avant application
 (rechargement sans coupure des sessions ouvertes). **Aucun geste serveur de ce cycle.**
@@ -902,3 +903,52 @@ seule ma session d'administration `psql`, en clair par la socket locale du conte
 règle `host`. L'option `sslmode=no-verify` a été posée par `myia-ai-01:roo-extensions` dans l'adresse d'ai-01 à
 21:28Z (une ligne modifiée) ; sa mesure de 21:50:13Z (20 sessions d'ai-01, toutes en TLS) est confirmée, y compris
 pour les sessions sans nom d'application.
+
+### 01/01 22:22Z – 02/01 06:57Z — nuit de la chaîne, décision (b), quatre rôles de plus
+
+**Décision du coordinateur (DM `rx-5072-deadline-b-20270101`, 01/01 23:04Z)** : (b) — le retrait du compte partagé
+(geste 5) et le plafond `pg_hba` (geste 3) **attendent le dernier siège basculé** ; aucun siège n'est coupé ; le 04/01
+devient une date de relecture. `hostssl` garde sa propre condition (0 session d'ai-01 sans TLS).
+
+**Nuit du 01/01 au 02/01** (tirs uniques 22:22Z, 22:52Z, 23:22Z, 23:52Z, 00:22Z ; lecture seule, aucun dépôt) :
+
+| Siège | Résultat | Suite |
+|---|---|---|
+| po-2024 | bascule tenue après la fermeture de sa fenêtre (22:11Z) : 1 à 4 sessions sous son rôle, 0 étiquetée sous `unified_store` | demande envoyée à 23:52Z : contrôler sa copie de restauration `.env` le 02/01 |
+| po-2026 | fenêtre close à 23:11Z **sans dépôt** (il avait demandé d'attendre à 21:44Z) ; à 02:09Z : « n'engage ni changement de configuration ni arrêt de serveurs sans autorisation applicable » | repli 02/01 11:11Z, **rotation puis dépôt** sur son « dépose », hors ordre si besoin |
+| po-2028 | fenêtre close à 00:11Z **sans dépôt** : le siège attend une autorisation (`Q-rx-PG-5072` au `global`) ; le coordinateur lui a écrit (accord du 06/12) | passes des 02/01 12:11Z puis 22:11Z, sur son « dépose » |
+
+Avant le dump de 02/01 01:33Z : 0 pièce d'identifiants de la lane dans `roosync_attachments` (deux critères
+concordants) ; les 67 pièces `.env` présentes viennent toutes d'autres machines.
+
+**Avant le retrait du compte partagé — copie de restauration du `.env`** (point de po-2024, relayé par le
+coordinateur) : chaque siège garde une copie du `.env` du RSM dans `~/.roo-state-manager/.env`, que
+`restore-mcp-env.ps1` remet en place en cas de perte ; une copie d'avant la bascule ramènerait le compte partagé.
+Donc, pour chaque siège basculé : preuve de bascule **et** copie postérieure à la bascule (contrôle le lendemain, date
+et taille, sans lire le contenu). Le contrôle reste porté par cette lane (une seule liste). Mesure ai-01 du 01/01
+23:22Z : 6 225 o, mtime 28/12 23:28:32Z ; tâche `RSM-backup-mcp-env-daily` (07:17Z), résultat 0 ; marqueurs comptés
+sans afficher le contenu : 1 ligne au rôle de siège, 0 sous la forme `unified_store:`.
+
+**Cycle du 02/01 06:53Z — quatre rôles créés** (`--check` exit 0 quatre fois, puis création : 9 preuves chacun,
+exit 0, sans coupure) :
+
+| Siège | Rôle | Créé | Valeur |
+|---|---|---|---|
+| `myia-po-2027` | `seat.myia-po-2027.roo-extensions` | 06:56:30Z | 291 o |
+| `myia-web1` | `seat.myia-web1.roo-extensions` | 06:56:39Z | 288 o |
+| `myia-web2` | `seat.myia-web2.roo-extensions` | 06:56:47Z | 288 o |
+| `myia-po-2023` | `seat.myia-po-2023.roo-extensions` | 06:56:57Z | 291 o |
+
+Même commande que le 01/01, sans `--list-in-hba` (plafond non installé). Fichiers dans `.tmp\step2-chain\`, ACL
+héritée du dossier (`MYIA` et `Système` seuls, lue par `icacls` après coup). **Les 9 rôles existent ; 3 sièges sont
+basculés.** Préalable #5849 posé aux quatre sièges à 06:57Z (`pg-5072-seat-<machine>-prealable-20270102T0700Z`) avec
+les deux corrections de procédure ; tirs uniques armés pour les ouvertures et fermetures de fenêtre (11:11Z, 11:41Z,
+12:11Z, 12:41Z, 13:11Z, 13:41Z, 14:41Z, 15:11Z, 19:41Z, 21:41Z, 22:11Z).
+
+**Trace au journal serveur, à ne pas prendre pour une attaque** : la création d'un rôle laisse, dans la seconde qui
+précède `CREATED |`, 2 `password authentication failed for user "seat.…"` (preuve « un mot de passe faux est
+refusé ») et 1 `permission denied to create database` sous `app=psql` (preuve « instruction d'administration
+refusée ») — lu sur les créations du 01/01 (19:11–19:12Z) dans la fenêtre du cycle de 06:53Z.
+
+**Usage** : `--check` sans `--store-in` répond exit 1 (« say where the password goes ») — donner un chemin jetable
+inexistant.
