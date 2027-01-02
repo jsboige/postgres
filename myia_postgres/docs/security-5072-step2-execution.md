@@ -952,3 +952,41 @@ refusée ») — lu sur les créations du 01/01 (19:11–19:12Z) dans la fenêtr
 
 **Usage** : `--check` sans `--store-in` répond exit 1 (« say where the password goes ») — donner un chemin jetable
 inexistant.
+
+## 02/01 — journée de la chaîne : po-2027 déposé et prouvé ; relecture des copies de restauration
+
+**po-2027 (4e siège basculé et prouvé).** Préalable #5849 confirmé par le siège **sur mesure** (11:46Z : commit
+`df31eff0` présent, `merge-base --is-ancestor` exit 0 sur `main`), « dépose » demandée à 11:48Z. Pièce déposée à
+**11:56Z** (message `pg-5072-po2027-remise-20270102T1157Z`, 291 o, `destruct_after: 2h`, destruction à la lecture
+désactivée) — **sans rotation** : po-2027 est dans sa fenêtre principale, pas à un repli. Bascule annoncée à
+12:00:09Z : une seule ligne `UNIFIED_STORE_PG_URL` réécrite dans le `.env` **vivant** (103 autres lignes identiques,
+empreinte comparée avant/après), fichier écrit à 11:58:37Z ; arrêt de 12 processus RSM à 11:59:27Z ; relance à
+11:59:33Z ; pièce récupérée avec `targetPath` hors dépôt puis supprimée par son nom, message marqué lu après
+l'écriture. **Preuve à 12:11Z** : 1 session sous `seat.myia-po-2027.roo-extensions` (ouverte 12:11:02Z), **0** session
+étiquetée `myia-po-2027` sous `unified_store` ; journal serveur : 97 autorisations `user=seat.myia-po-2027` depuis
+11:56Z. Nettoyage : `attachments_delete` (uuid `82817291-a973-40c4-b763-e4d3da645658`) → 0 ligne pour ce `message_id`
+et 0 pièce `seat-%` au total ; fichier local supprimé ; commentaire d'issue `8306531653` ; ACK au siège avec la
+demande de la date et de la taille de sa copie de restauration (03/01) et **le feu vert de détruire sa sauvegarde
+hors dépôt de l'ancien `.env`** (elle porte les identifiants du compte partagé).
+
+**Tirs de rattrapage — pourquoi.** Le « oui » de po-2027 est arrivé à 11:46Z et sa « dépose » à 11:48Z, **pendant sa
+passe** : le tir de rattrapage de 11:56Z a permis le dépôt dans la fenêtre. Sans lui, le siège serait resté sans
+bascule jusqu'à son repli de 21:41Z — **12 h perdues**, pas une journée. Règle retenue : un siège ne voit la pièce
+que pendant sa passe ; un « oui » arrivé après le tir d'ouverture doit être rattrapé dans les 15 minutes. Trois
+tirs de rattrapage armés (11:56Z, 12:56Z, 13:26Z) ; à re-armer après chaque ouverture de fenêtre de la journée.
+
+**Copies de restauration `.env` — mesures du 02/01.**
+- *ai-01* (07:27Z) : copie 6 243 o, horodatage de contenu 01/01 21:28:55Z, 1 marqueur de rôle de siège, 0 ligne
+  `unified_store:` ; tâche `RSM-backup-mcp-env-daily` passée à 07:17:01Z (résultat 0). **Ce qui date la copie est
+  l'estampille de son instantané** (`.env.bak.20270102-081702`), pas le mtime du fichier : `Copy-Item` conserve
+  l'horodatage de la source, donc le mtime date le contenu.
+- *po-2024* (10:47Z) : sa copie était **antérieure à sa bascule** (30/12 21:13:30Z, 4 462 o, 0 ligne de rôle de
+  siège) ; la tâche quotidienne **n'existe pas sur ce poste** ; refaite à la main → 4 505 o, 1 ligne de rôle de siège,
+  0 ligne `unified_store`, copie hors site écrite avec le mot de passe masqué. **Ces comptages suffisent comme preuve.**
+- *po-2023* : son « oui » est arrivé sans marquer le DM de préalable lu — **un siège peut lire et répondre sans
+  marquer le message lu** ; « non lu en base » ne prouve donc pas « non vu ».
+
+**État de la chaîne : 4 sièges basculés et prouvés** (ai-01, po-2025, po-2024, po-2027) ; restent **po-2023,
+po-2026, po-2028, web1, web2**. Le retrait du compte partagé et le plafond `pg_hba` (gestes 3 et 5) restent
+conditionnés au **dernier** siège basculé (décision (b) du coordinateur, 01/01 23:04Z) ; 04/01 est une date de
+relecture, pas un couperet.
